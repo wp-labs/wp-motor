@@ -1,3 +1,4 @@
+use crate::core::privacy_stats::{self, Op as StatsOp};
 use crate::language::{
     Encoding, Hash, HashAlgo, Mask, MaskKind, MaskText, MaskTextKind, NameStyle, OnError,
     PIPE_HASH, PIPE_MASK, PIPE_MASK_TEXT, PIPE_REMOVE, PIPE_TOKENIZE, PipeFun, Remove, TokenAlgo,
@@ -33,6 +34,13 @@ fn cut_err<T>(label: &'static str, msg: &'static str) -> WResult<T> {
 
 fn backtrack<T>() -> WResult<T> {
     Err(ErrMode::Backtrack(ContextError::new()))
+}
+
+/// 解析期登记计数槽；模型名来自模型解析作用域（`oml_conf_code`）。
+fn declare_slot(op: StatsOp, kind: &'static str) -> &'static privacy_stats::Slot {
+    let model = crate::parser::static_ctx::current_model()
+        .unwrap_or_else(|| privacy_stats::UNKNOWN_MODEL.to_string());
+    privacy_stats::declare(&model, op, kind)
 }
 
 fn expect_fun(data: &mut &str, expected: &'static str) -> WResult<()> {
@@ -343,6 +351,7 @@ pub fn oml_mask(data: &mut &str) -> WResult<PipeFun> {
         }
     }
     symbol_bracket_end.parse_next(data)?;
+    mask.stats = Some(declare_slot(StatsOp::Mask, kind.name()));
     Ok(PipeFun::Mask(mask))
 }
 
@@ -368,6 +377,7 @@ pub fn oml_mask_text(data: &mut &str) -> WResult<PipeFun> {
         }
     }
     symbol_bracket_end.parse_next(data)?;
+    mask_text.stats = Some(declare_slot(StatsOp::MaskText, kind.name()));
     Ok(PipeFun::MaskText(mask_text))
 }
 
@@ -412,6 +422,7 @@ pub fn oml_hash(data: &mut &str) -> WResult<PipeFun> {
         }
     }
     symbol_bracket_end.parse_next(data)?;
+    hash.stats = Some(declare_slot(StatsOp::Hash, hash.algo.name()));
     Ok(PipeFun::Hash(hash))
 }
 
@@ -441,6 +452,7 @@ pub fn oml_tokenize(data: &mut &str) -> WResult<PipeFun> {
     }
     symbol_bracket_end.parse_next(data)?;
     // Keys are fixed: the engine uses the system-level `pii_key`.
+    token.stats = Some(declare_slot(StatsOp::Tokenize, token.algo.name()));
     Ok(PipeFun::Tokenize(token))
 }
 

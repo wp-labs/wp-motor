@@ -4,7 +4,7 @@ use crate::language::{EvalExp, ObjModel, PreciseEvaluator};
 use crate::parser::error::OMLCodeErrorTait;
 use crate::parser::keyword::{kw_head_sep_line, kw_oml_enable, kw_oml_name, kw_static};
 use crate::parser::oml_aggregate::oml_aggregate;
-use crate::parser::static_ctx::{clear_symbols, install_symbols};
+use crate::parser::static_ctx::{ModelScope, clear_symbols, install_symbols};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use winnow::ascii::multispace0;
@@ -61,6 +61,7 @@ impl Drop for StaticSymbolGuard {
 pub fn oml_conf_code(data: &mut &str) -> WResult<ObjModel> {
     let _static_symbol_guard = StaticSymbolGuard::new();
     let name = oml_conf_head.parse_next(data)?;
+    let _model_scope = ModelScope::enter(&name);
     debug_rule!("obj model: {} begin ", name);
     let mut a_items = ObjModel::new(name);
 

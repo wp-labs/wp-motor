@@ -4,9 +4,32 @@ use crate::runtime::actor::signal::ShutdownCmd;
 use crate::runtime::supervisor::monitor::{ActorMonitor, MonitorSinkHandle};
 use crate::stat::MonSend;
 use wp_conf::RunArgs;
+use wp_log::info_ctrl;
 use wp_stat::StatRequires;
 
 // 启动 sink/infra 的旧版启动器也复用以确保接收端生命周期正确
+
+/// 启动时打印已声明的隐私算子分布，避免「模型里写了 mask 但没人知道」的情况。
+fn log_privacy_summary() {
+    let summary = oml::core::privacy_stats::summary();
+    if summary.is_empty() {
+        return;
+    }
+    let op_total: usize = summary.iter().map(|(_, ops)| ops.len()).sum();
+    info_ctrl!(
+        "privacy stats: {} model(s), {} operator(s) declared",
+        summary.len(),
+        op_total
+    );
+    for (model, ops) in summary {
+        let text = ops
+            .iter()
+            .map(|(op, kind)| format!("{op}({kind})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        info_ctrl!("privacy stats: {model}: {text}");
+    }
+}
 
 pub fn start_moni_tasks(
     args: &RunArgs,
@@ -38,6 +61,7 @@ pub fn start_moni_tasks(
         resource.source_count(),
         resource.acceptor_count()
     );
+    log_privacy_summary();
 
     (mon_send, moni_group, moni_sink)
 }

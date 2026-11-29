@@ -5,6 +5,28 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.44.0] - 2026-11-29
+
+### Added
+
+- **OML 隐私算子运行期统计**：`mask` / `mask_text` / `hash` / `tokenize` 现在会按「模型 × 算子 × kind」
+  统计处理量，分四种结果：`applied`（确实脱敏/哈希/令牌化）、`no_match`（扫描无命中）、
+  `empty`（字段为空或缺失）、`error`（fail-closed：类型不匹配或缺密钥）。统计每秒经 monitor
+  导出为 `oml_privacy_handled_total` / `oml_privacy_fragments_total`（需 wp-connectors ≥ 0.26），
+  可以在 Grafana 上回答「每个模型到底安全处理了多少数据、抹掉了多少敏感片段、有没有走 fail-closed」，
+  并对「配了但一条都没跑」告警（已声明的算子启动即导出 0 线）。不需要任何配置，热路径仅一次原子加。
+- **启动摘要**：启动时打印已声明的隐私算子分布（每个模型一行，如 `access_log: mask(mobile), mask_text(pii)`），
+  让「模型里写了什么脱敏」在日志里也能看到。
+- **`check --what oml` 静态审计**：字段名看起来是 PII（手机号/身份证/邮箱/凭据/IP/地址/姓名）
+  却没有挂任何隐私算子时，作为**非阻塞提示**报出来，不影响检查结论；同时会打印「N 条提示」。
+
+### Fixed
+
+- **`mask_text(domain)` 不幂等**：对已脱敏的 `***.example.com` 再扫一次会变成 `***.***.example.com`，
+  前缀不断累积。现在已脱敏前缀会被正则整体识别，重扫输出不变。
+- **`mask_text(http_auth)` / `mask_text(pii)` 重扫重复计数**：已脱敏的凭据头重扫时文本没变，
+  但会被再“替换”一次而多计一个片段；现在「替换结果与原串相同」不计入，`applied` 始终等于「输出确实变了」。
+
 ## [1.43.0] - 2026-11-26
 
 ### Added

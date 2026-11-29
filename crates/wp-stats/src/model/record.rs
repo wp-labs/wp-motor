@@ -23,6 +23,9 @@ pub enum StatStage {
     Parse,
     #[serde(rename = "sink")]
     Sink,
+    /// OML 隐私算子（mask / mask_text / hash / tokenize）的处理量。
+    #[serde(rename = "privacy")]
+    Privacy,
 }
 
 #[derive(Clone, Debug)]

@@ -12,6 +12,7 @@ use super::privacy::{
     select_pool_v6, value_text,
 };
 use crate::core::prelude::*;
+use crate::core::privacy_stats::{self as stats, ErrorKind, Outcome};
 use crate::language::{DEFAULT_SALT_NAME, MaskText, MaskTextKind};
 use regex::Regex;
 use std::net::{IpAddr, Ipv4Addr};
@@ -41,7 +42,10 @@ lazy_re!(id_card_re, r"(?-u)\b\d{17}[\dXx]\b");
 lazy_re!(ipv4_re, r"(?-u)\b(?:\d{1,3}\.){3}\d{1,3}\b");
 lazy_re!(
     domain_re,
-    r"(?-u)\b(?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,11}\b"
+    // The optional `*+.` prefix lets an already-masked domain (`***.example.com`)
+    // be matched as a whole, so re-scanning it is a no-op instead of prepending
+    // another `***.`.
+    r"(?-u)(?:\*+\.)?\b(?:[A-Za-z0-9](?:[A-Za-z0-9\-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,11}\b"
 );
 // Credential-ish `key=value` / `key: value` pairs. `authorization` is handled
 // by `http_auth_re` (it needs to keep the scheme), so it is not listed here.
@@ -70,52 +74,119 @@ impl ValueProcessor for MaskText {
         let name = in_val.get_name().to_string();
         let Some(text) = value_text(in_val.get_value()) else {
             if is_missing(in_val.get_value()) {
+                record_scan(self.stats, Outcome::Empty, 0);
                 return in_val;
             }
             // Composite values (object/array) cannot be scanned here. Failing
             // closed is safer than letting an unexamined structure through.
+            record_scan(self.stats, Outcome::Error(ErrorKind::TypeMismatch), 0);
             return DataField::from_chars(name, self.placeholder().to_string());
         };
         if text.is_empty() {
+            record_scan(self.stats, Outcome::Empty, 0);
             return in_val;
         }
-        DataField::from_chars(name, mask_text(self, &text))
+        let scan = mask_text(self, &text);
+        let outcome = if scan.fragments == 0 {
+            Outcome::NoMatch
+        } else if scan.salt_fallback {
+            // 替换发生了，但用的是占位符回退（无盐）——按 fail-closed 归类。
+            Outcome::Error(ErrorKind::SecretMissing)
+        } else {
+            Outcome::Applied
+        };
+        record_scan(self.stats, outcome, scan.fragments as u64);
+        DataField::from_chars(name, scan.text)
+    }
+}
+
+/// 按槽计数；算子未经解析期登记时不做任何事。
+fn record_scan(slot: Option<&'static stats::Slot>, outcome: Outcome, fragments: u64) {
+    if let Some(slot) = slot {
+        slot.record(outcome, fragments);
+    }
+}
+
+/// `mask_text` 一次扫描的结果。
+struct ScanResult {
+    text: String,
+    /// 已替换的片段数（0 表示完全没命中）。
+    fragments: usize,
+    /// 是否因无盐而退化成占位符。
+    salt_fallback: bool,
+}
+
+impl ScanResult {
+    fn plain(text: String, fragments: usize) -> Self {
+        Self {
+            text,
+            fragments,
+            salt_fallback: false,
+        }
     }
 }
 
 /// Apply the scan contract for this operator.
-fn mask_text(op: &MaskText, text: &str) -> String {
+fn mask_text(op: &MaskText, text: &str) -> ScanResult {
     match op.kind {
-        MaskTextKind::Pii => mask_text_pii(op, text),
-        MaskTextKind::HttpAuth => mask_text_http_auth(op, text),
+        MaskTextKind::Pii => {
+            let (text, fragments) = mask_text_pii(op, text);
+            ScanResult::plain(text, fragments)
+        }
+        MaskTextKind::HttpAuth => {
+            let (text, fragments) = mask_text_http_auth(op, text);
+            ScanResult::plain(text, fragments)
+        }
         MaskTextKind::Ip => mask_text_ip(op, text),
-        MaskTextKind::Mobile => mask_text_mobile(op, text),
-        MaskTextKind::IdCard => mask_text_id_card(op, text),
-        MaskTextKind::Mail => mask_text_mail(op, text),
-        MaskTextKind::Domain => mask_text_domain(op, text),
+        MaskTextKind::Mobile => {
+            let (text, fragments) = mask_text_mobile(op, text);
+            ScanResult::plain(text, fragments)
+        }
+        MaskTextKind::IdCard => {
+            let (text, fragments) = mask_text_id_card(op, text);
+            ScanResult::plain(text, fragments)
+        }
+        MaskTextKind::Mail => {
+            let (text, fragments) = mask_text_mail(op, text);
+            ScanResult::plain(text, fragments)
+        }
+        MaskTextKind::Domain => {
+            let (text, fragments) = mask_text_domain(op, text);
+            ScanResult::plain(text, fragments)
+        }
     }
 }
 
-/// Replace every regex match for which `map` returns `Some`.
-fn replace_matches<F>(text: &str, re: &Regex, mut map: F) -> String
+/// Replace every regex match for which `map` returns `Some`; returns the
+/// replacement count alongside the new text.
+///
+/// A replacement identical to the matched text is **not** counted and not
+/// written: that keeps `applied`/`fragments` truthful (only real changes) and
+/// makes re-scanning already-masked text a `no_match`.
+fn replace_matches<F>(text: &str, re: &Regex, mut map: F) -> (String, usize)
 where
     F: FnMut(&str) -> Option<String>,
 {
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
+    let mut count = 0;
     for matched in re.find_iter(text) {
         let Some(replacement) = map(matched.as_str()) else {
             continue;
         };
+        if replacement == matched.as_str() {
+            continue;
+        }
         out.push_str(&text[last..matched.start()]);
         out.push_str(&replacement);
         last = matched.end();
+        count += 1;
     }
     out.push_str(&text[last..]);
-    out
+    (out, count)
 }
 
-fn mask_text_mobile(op: &MaskText, text: &str) -> String {
+fn mask_text_mobile(op: &MaskText, text: &str) -> (String, usize) {
     let ch = op.mask_char();
     let placeholder = op.placeholder();
     let keep_last = op.keep_last.unwrap_or(4);
@@ -124,7 +195,7 @@ fn mask_text_mobile(op: &MaskText, text: &str) -> String {
     })
 }
 
-fn mask_text_id_card(op: &MaskText, text: &str) -> String {
+fn mask_text_id_card(op: &MaskText, text: &str) -> (String, usize) {
     let ch = op.mask_char();
     let placeholder = op.placeholder();
     let keep_first = op.keep_first.unwrap_or(6);
@@ -135,7 +206,7 @@ fn mask_text_id_card(op: &MaskText, text: &str) -> String {
     })
 }
 
-fn mask_text_mail(op: &MaskText, text: &str) -> String {
+fn mask_text_mail(op: &MaskText, text: &str) -> (String, usize) {
     let ch = op.mask_char();
     let placeholder = op.placeholder();
     let keep_first = op.keep_first.unwrap_or(1);
@@ -145,7 +216,7 @@ fn mask_text_mail(op: &MaskText, text: &str) -> String {
     })
 }
 
-fn mask_text_domain(op: &MaskText, text: &str) -> String {
+fn mask_text_domain(op: &MaskText, text: &str) -> (String, usize) {
     let ch = op.mask_char();
     let placeholder = op.placeholder();
     let keep_levels = op.keep_levels.unwrap_or(2);
@@ -154,10 +225,11 @@ fn mask_text_domain(op: &MaskText, text: &str) -> String {
     })
 }
 
-fn mask_text_secret_kv(op: &MaskText, text: &str) -> String {
+fn mask_text_secret_kv(op: &MaskText, text: &str) -> (String, usize) {
     let placeholder = op.placeholder();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
+    let mut count = 0;
     for caps in secret_kv_re().captures_iter(text) {
         let value = caps.name("value").expect("pattern has a value group");
         if value.as_str() == placeholder {
@@ -166,22 +238,31 @@ fn mask_text_secret_kv(op: &MaskText, text: &str) -> String {
         out.push_str(&text[last..value.start()]);
         out.push_str(placeholder);
         last = value.end();
+        count += 1;
     }
     out.push_str(&text[last..]);
-    out
+    (out, count)
 }
 
-fn mask_text_http_auth(op: &MaskText, text: &str) -> String {
-    let text = replace_header_values(op, text, http_auth_re());
-    replace_header_values(op, &text, auth_token_inline_re())
+fn mask_text_http_auth(op: &MaskText, text: &str) -> (String, usize) {
+    let (text, first) = replace_header_values(op, text, http_auth_re());
+    let (text, second) = replace_header_values(op, &text, auth_token_inline_re());
+    (text, first + second)
 }
 
-fn replace_header_values(op: &MaskText, text: &str, re: &Regex) -> String {
+fn replace_header_values(op: &MaskText, text: &str, re: &Regex) -> (String, usize) {
     let placeholder = op.placeholder();
     let mut out = String::with_capacity(text.len());
     let mut last = 0;
+    let mut count = 0;
     for caps in re.captures_iter(text) {
         let whole = caps.get(0).expect("whole match is always present");
+        if let Some(value) = caps.name("value")
+            && value.as_str() == placeholder
+        {
+            // Already masked: leave it alone so re-scanning is a no-op.
+            continue;
+        }
         out.push_str(&text[last..whole.start()]);
         if let Some(head) = caps.name("head") {
             out.push_str(head.as_str());
@@ -191,32 +272,41 @@ fn replace_header_values(op: &MaskText, text: &str, re: &Regex) -> String {
         }
         out.push_str(placeholder);
         last = whole.end();
+        count += 1;
     }
     out.push_str(&text[last..]);
-    out
+    (out, count)
 }
 
-fn mask_text_ip(op: &MaskText, text: &str) -> String {
+fn mask_text_ip(op: &MaskText, text: &str) -> ScanResult {
     let salt = ip_salt(op);
+    let degraded = salt.is_none();
     let placeholder = op.placeholder();
-    let after_v4 = replace_matches(text, ipv4_re(), |matched| {
+    let (after_v4, v4) = replace_matches(text, ipv4_re(), |matched| {
         let ip = matched.parse::<Ipv4Addr>().ok()?;
         Some(match &salt {
             Some(salt) => map_ipv4(ip, salt, select_pool_v4(op.pool)).to_string(),
             None => placeholder.to_string(),
         })
     });
-    mask_text_ipv6_tokens(op, &after_v4, salt.as_deref())
+    let (out, v6) = mask_text_ipv6_tokens(op, &after_v4, salt.as_deref());
+    let fragments = v4 + v6;
+    ScanResult {
+        text: out,
+        fragments,
+        salt_fallback: degraded && fragments > 0,
+    }
 }
 
 /// IPv6 literals are hard to pin down with a single regex (compressed forms,
 /// scoped addresses), so scan maximal IP-character runs and let `IpAddr`
 /// decide. Only successfully parsed IPv6 values are replaced.
-fn mask_text_ipv6_tokens(op: &MaskText, text: &str, salt: Option<&[u8]>) -> String {
+fn mask_text_ipv6_tokens(op: &MaskText, text: &str, salt: Option<&[u8]>) -> (String, usize) {
     let placeholder = op.placeholder();
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut emitted = 0;
+    let mut count = 0;
     let mut i = 0;
     while i < bytes.len() {
         if !is_ip_token_byte(bytes[i]) {
@@ -246,9 +336,10 @@ fn mask_text_ipv6_tokens(op: &MaskText, text: &str, salt: Option<&[u8]>) -> Stri
         out.push_str(&mapped);
         out.push_str(suffix);
         emitted = i;
+        count += 1;
     }
     out.push_str(&text[emitted..]);
-    out
+    (out, count)
 }
 
 fn is_ip_token_byte(b: u8) -> bool {
@@ -285,14 +376,15 @@ fn ip_salt(op: &MaskText) -> Option<Vec<u8>> {
     }
 }
 
-fn mask_text_pii(op: &MaskText, text: &str) -> String {
+fn mask_text_pii(op: &MaskText, text: &str) -> (String, usize) {
     // HTTP headers first: `authorization` needs its scheme preserved, and the
     // credential key/value pass must not re-handle them.
-    let text = mask_text_http_auth(op, text);
-    let text = mask_text_secret_kv(op, &text);
-    let text = mask_text_mail(op, &text);
-    let text = mask_text_mobile(op, &text);
-    mask_text_id_card(op, &text)
+    let (text, http) = mask_text_http_auth(op, text);
+    let (text, kv) = mask_text_secret_kv(op, &text);
+    let (text, mail) = mask_text_mail(op, &text);
+    let (text, mobile) = mask_text_mobile(op, &text);
+    let (text, id_card) = mask_text_id_card(op, &text);
+    (text, http + kv + mail + mobile + id_card)
 }
 
 /// GB 11643-1999 checksum. Used to avoid treating arbitrary 18-digit numbers
@@ -325,11 +417,16 @@ mod tests {
         MaskText::new(kind)
     }
 
+    /// 只关心扫描后的文本，忽略计数。
+    fn scan(op: &MaskText, text: &str) -> String {
+        mask_text(op, text).text
+    }
+
     #[test]
     fn scans_and_keeps_surrounding_text() {
         let text = "user=huangxingbo password=Dayu@1234 mobile=13800138000 \
                     email=zhangsan@example.com from 10.168.0.123";
-        let out = mask_text(&op(MaskTextKind::Pii), text);
+        let out = scan(&op(MaskTextKind::Pii), text);
         assert_eq!(
             out,
             "user=huangxingbo password=[REDACTED] mobile=*******8000 \
@@ -340,7 +437,7 @@ mod tests {
     #[test]
     fn pii_leaves_text_without_matches_untouched() {
         let text = "2026-10-20 15:26:46 DEBUG MsgUserContext - login user=huangxingbo";
-        assert_eq!(mask_text(&op(MaskTextKind::Pii), text), text);
+        assert_eq!(scan(&op(MaskTextKind::Pii), text), text);
     }
 
     #[test]
@@ -351,7 +448,7 @@ mod tests {
                     Content-Type: application/json\n\
                     Cookie: session=abc; theme=dark\n";
         assert_eq!(
-            mask_text(&op(MaskTextKind::HttpAuth), text),
+            scan(&op(MaskTextKind::HttpAuth), text),
             "POST /mgmt/tm/util/bash HTTP/1.1\n\
              Authorization: Basic [REDACTED]\n\
              X-F5-Auth-Token: [REDACTED]\n\
@@ -363,7 +460,7 @@ mod tests {
     #[test]
     fn scan_mobile_only_touches_the_number() {
         assert_eq!(
-            mask_text(&op(MaskTextKind::Mobile), "call 13800138000 now"),
+            scan(&op(MaskTextKind::Mobile), "call 13800138000 now"),
             "call *******8000 now"
         );
     }
@@ -371,7 +468,7 @@ mod tests {
     #[test]
     fn scan_mail_keeps_domain_and_other_text() {
         assert_eq!(
-            mask_text(&op(MaskTextKind::Mail), "mail=alice@example.com."),
+            scan(&op(MaskTextKind::Mail), "mail=alice@example.com."),
             "mail=a***@example.com."
         );
     }
@@ -380,16 +477,16 @@ mod tests {
     fn scan_does_not_treat_numbers_inside_id_cards_as_mobiles() {
         let text = "id 110101199003078515 ok";
         assert_eq!(
-            mask_text(&op(MaskTextKind::IdCard), text),
+            scan(&op(MaskTextKind::IdCard), text),
             "id 110101********8515 ok"
         );
-        assert_eq!(mask_text(&op(MaskTextKind::Mobile), text), text);
+        assert_eq!(scan(&op(MaskTextKind::Mobile), text), text);
     }
 
     #[test]
     fn scan_ip_maps_each_address() {
         let text = "from 203.0.113.5 and 2001:4860:4860::8888";
-        let out = mask_text(
+        let out = scan(
             &{
                 let mut o = op(MaskTextKind::Ip);
                 o.allow_unsalted = true;
@@ -414,7 +511,7 @@ mod tests {
         let mut o = op(MaskTextKind::Ip);
         o.allow_unsalted = true;
         assert_eq!(
-            mask_text(&o, "std::vector and d:: inside code"),
+            scan(&o, "std::vector and d:: inside code"),
             "std::vector and d:: inside code"
         );
     }
@@ -423,7 +520,7 @@ mod tests {
     fn scan_ip_never_leaks_the_original_address() {
         // Whether `pii_salt` happens to be set by a parallel test or not, the
         // original address must never survive the scan.
-        let out = mask_text(&op(MaskTextKind::Ip), "from 203.0.113.5");
+        let out = scan(&op(MaskTextKind::Ip), "from 203.0.113.5");
         assert!(!out.contains("203.0.113.5"), "got {out}");
     }
 
@@ -436,7 +533,7 @@ mod tests {
     #[test]
     fn secret_value_placeholder_is_idempotent() {
         assert_eq!(
-            mask_text(&op(MaskTextKind::Pii), "password=[REDACTED]"),
+            scan(&op(MaskTextKind::Pii), "password=[REDACTED]"),
             "password=[REDACTED]"
         );
     }
@@ -444,7 +541,7 @@ mod tests {
     #[test]
     fn secret_kv_matches_prefixed_keys() {
         assert_eq!(
-            mask_text(
+            scan(
                 &op(MaskTextKind::Pii),
                 "db_password=Hunter2 client_secret=xyz"
             ),
@@ -452,7 +549,7 @@ mod tests {
         );
         // A key embedded in a longer word is not a credential key.
         assert_eq!(
-            mask_text(&op(MaskTextKind::Pii), "mypassword=Hunter2"),
+            scan(&op(MaskTextKind::Pii), "mypassword=Hunter2"),
             "mypassword=Hunter2"
         );
     }
@@ -460,7 +557,7 @@ mod tests {
     #[test]
     fn secret_kv_masks_quoted_values() {
         assert_eq!(
-            mask_text(&op(MaskTextKind::Pii), "password=\"a b\" token='x y'"),
+            scan(&op(MaskTextKind::Pii), "password=\"a b\" token='x y'"),
             "password=[REDACTED] token=[REDACTED]"
         );
     }
@@ -468,7 +565,7 @@ mod tests {
     #[test]
     fn http_auth_handles_single_line_payloads() {
         assert_eq!(
-            mask_text(
+            scan(
                 &op(MaskTextKind::HttpAuth),
                 "request Authorization: Basic dXNlcjpwdw== status=200"
             ),
@@ -481,7 +578,7 @@ mod tests {
         // A header embedded in a longer single-line value is picked up by the
         // inline fallback, which stops at the next whitespace.
         assert_eq!(
-            mask_text(
+            scan(
                 &op(MaskTextKind::Pii),
                 "req Authorization: Basic dXNlcjpwdw== status=200"
             ),
@@ -493,7 +590,7 @@ mod tests {
     fn http_auth_covers_proxy_authorization_and_set_cookie() {
         let text = "Proxy-Authorization: Basic abc\nSet-Cookie: sid=1; HttpOnly\nOther: x";
         assert_eq!(
-            mask_text(&op(MaskTextKind::HttpAuth), text),
+            scan(&op(MaskTextKind::HttpAuth), text),
             "Proxy-Authorization: Basic [REDACTED]\nSet-Cookie: [REDACTED]\nOther: x"
         );
     }
@@ -502,7 +599,7 @@ mod tests {
     fn http_auth_preserves_crlf() {
         let text = "GET / HTTP/1.1\r\nAuthorization: Bearer abc\r\nHost: h\r\n";
         assert_eq!(
-            mask_text(&op(MaskTextKind::HttpAuth), text),
+            scan(&op(MaskTextKind::HttpAuth), text),
             "GET / HTTP/1.1\r\nAuthorization: Bearer [REDACTED]\r\nHost: h\r\n"
         );
     }
@@ -510,42 +607,51 @@ mod tests {
     #[test]
     fn ascii_boundaries_match_next_to_han_text() {
         assert_eq!(
-            mask_text(&op(MaskTextKind::Mobile), "手机13800138000结束"),
+            scan(&op(MaskTextKind::Mobile), "手机13800138000结束"),
             "手机*******8000结束"
         );
         assert_eq!(
-            mask_text(&op(MaskTextKind::IdCard), "证件110101199003078515号"),
+            scan(&op(MaskTextKind::IdCard), "证件110101199003078515号"),
             "证件110101********8515号"
         );
     }
 
     #[test]
     fn pii_is_idempotent() {
-        let once = mask_text(&op(MaskTextKind::Pii), PII_LOG);
-        let twice = mask_text(&op(MaskTextKind::Pii), &once);
+        let once = scan(&op(MaskTextKind::Pii), PII_LOG);
+        let twice = scan(&op(MaskTextKind::Pii), &once);
         assert_eq!(once, twice);
+    }
+
+    #[test]
+    fn domain_scan_is_idempotent() {
+        // 已脱敏的 `***.example.com` 必须整体匹配，否则再扫一次会变成 `***.***.example.com`。
+        let once = scan(&op(MaskTextKind::Domain), "host api.example.com port 443");
+        let twice = scan(&op(MaskTextKind::Domain), &once);
+        assert_eq!(once, "host ***.example.com port 443");
+        assert_eq!(twice, once);
     }
 
     #[test]
     fn http_auth_is_idempotent() {
         let text = "Authorization: Basic dXNlcjpwdw==\nX-Auth-Token: tok";
-        let once = mask_text(&op(MaskTextKind::HttpAuth), text);
-        let twice = mask_text(&op(MaskTextKind::HttpAuth), &once);
+        let once = scan(&op(MaskTextKind::HttpAuth), text);
+        let twice = scan(&op(MaskTextKind::HttpAuth), &once);
         assert_eq!(once, twice);
     }
 
     #[test]
     fn chained_mail_and_mobile_do_not_interfere() {
         let text = "mail=alice@example.com mobile=13800138000";
-        let mail = mask_text(&op(MaskTextKind::Mail), text);
-        let both = mask_text(&op(MaskTextKind::Mobile), &mail);
+        let mail = scan(&op(MaskTextKind::Mail), text);
+        let both = scan(&op(MaskTextKind::Mobile), &mail);
         assert_eq!(both, "mail=a***@example.com mobile=*******8000");
     }
 
     #[test]
     fn domain_scan_leaves_the_rest_alone() {
         assert_eq!(
-            mask_text(&op(MaskTextKind::Domain), "host api.example.com port 443"),
+            scan(&op(MaskTextKind::Domain), "host api.example.com port 443"),
             "host ***.example.com port 443"
         );
     }
@@ -554,7 +660,7 @@ mod tests {
     fn secret_kv_covers_all_key_variants() {
         let text = "pass=a pwd=b api_key=c access_key=d secret_key=e auth_token=f";
         assert_eq!(
-            mask_text(&op(MaskTextKind::Pii), text),
+            scan(&op(MaskTextKind::Pii), text),
             "pass=[REDACTED] pwd=[REDACTED] api_key=[REDACTED] access_key=[REDACTED] secret_key=[REDACTED] auth_token=[REDACTED]"
         );
     }
@@ -562,7 +668,7 @@ mod tests {
     #[test]
     fn secret_kv_allows_spaces_around_the_separator() {
         assert_eq!(
-            mask_text(&op(MaskTextKind::Pii), "password = hunter2 ;"),
+            scan(&op(MaskTextKind::Pii), "password = hunter2 ;"),
             "password = [REDACTED] ;"
         );
     }

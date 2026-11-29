@@ -139,6 +139,9 @@ pub struct Mask {
     pub on_error: OnError,
     pub pool: Option<IpNet>,
     pub allow_unsalted: bool,
+    /// 解析期登记的计数槽（`privacy_stats`）；手工构造的算子为 `None`（不计数）。
+    #[doc(hidden)]
+    pub stats: Option<&'static crate::core::privacy_stats::Slot>,
 }
 
 impl Mask {
@@ -155,6 +158,7 @@ impl Mask {
             on_error: OnError::Placeholder,
             pool: None,
             allow_unsalted: false,
+            stats: None,
         }
     }
 
@@ -283,6 +287,9 @@ pub struct MaskText {
     pub placeholder: Option<String>,
     pub pool: Option<IpNet>,
     pub allow_unsalted: bool,
+    /// 解析期登记的计数槽（`privacy_stats`）；手工构造的算子为 `None`（不计数）。
+    #[doc(hidden)]
+    pub stats: Option<&'static crate::core::privacy_stats::Slot>,
 }
 
 impl MaskText {
@@ -297,6 +304,7 @@ impl MaskText {
             placeholder: None,
             pool: None,
             allow_unsalted: false,
+            stats: None,
         }
     }
 
@@ -398,6 +406,9 @@ pub struct Hash {
     pub algo: HashAlgo,
     pub encoding: Encoding,
     pub truncate: Option<usize>,
+    /// 解析期登记的计数槽（`privacy_stats`）；手工构造的算子为 `None`（不计数）。
+    #[doc(hidden)]
+    pub stats: Option<&'static crate::core::privacy_stats::Slot>,
 }
 
 impl Default for Hash {
@@ -406,6 +417,7 @@ impl Default for Hash {
             algo: HashAlgo::Sha256,
             encoding: Encoding::Hex,
             truncate: None,
+            stats: None,
         }
     }
 }
@@ -450,6 +462,9 @@ impl TokenAlgo {
 pub struct Tokenize {
     pub algo: TokenAlgo,
     pub prefix: String,
+    /// 解析期登记的计数槽（`privacy_stats`）；手工构造的算子为 `None`（不计数）。
+    #[doc(hidden)]
+    pub stats: Option<&'static crate::core::privacy_stats::Slot>,
 }
 
 impl Default for Tokenize {
@@ -457,6 +472,7 @@ impl Default for Tokenize {
         Self {
             algo: TokenAlgo::AesGcm,
             prefix: DEFAULT_TOKEN_PREFIX.to_string(),
+            stats: None,
         }
     }
 }

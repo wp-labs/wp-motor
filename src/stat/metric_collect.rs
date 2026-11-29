@@ -271,6 +271,21 @@ impl MetricCollectors {
         }
     }
 
+    /// 按记录维度批量计数。`count == 0` 也会建桶（与 [`Self::touch_task_record`] 同义），
+    /// 这样「已声明但本窗口没跑」的维度仍会出现在统计里，指标才有稳定的 0 线。
+    pub fn record_task_record_n(&mut self, target: &str, tdo: &DataRecord, count: usize) {
+        for idx in 0..self.unit_collectors_end {
+            self.items[idx].record_task_n_unit(target, count);
+        }
+        let (items, groups) = (&mut self.items, &self.data_groups);
+        for group in groups.iter() {
+            let data = extract_metric_dimensions_with_target(tdo, group.collect.as_slice());
+            for idx in group.indices.iter() {
+                items[*idx].record_task_n(target, data.clone(), count);
+            }
+        }
+    }
+
     /// Batch record helper for unit `()` dat_key: add `count` occurrences at once.
     pub fn record_task_batch(&mut self, target: &str, count: usize) {
         if count == 0 {

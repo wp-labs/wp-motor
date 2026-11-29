@@ -3,6 +3,8 @@ mod error;
 pub mod evaluator; // 公开 evaluator 模块
 mod model;
 mod prelude;
+pub mod privacy_audit;
+pub mod privacy_stats;
 pub use error::OMLRunError;
 pub use error::OMLRunReason;
 pub use error::OMLRunResult;

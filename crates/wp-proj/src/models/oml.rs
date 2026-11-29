@@ -76,10 +76,18 @@ impl Oml {
         Ok(())
     }
 
-    pub fn check(&self, _dict: &orion_variate::EnvDict) -> RunResult<CheckStatus> {
+    pub fn check(&self, dict: &orion_variate::EnvDict) -> RunResult<CheckStatus> {
+        self.check_with_warnings(dict).map(|(status, _)| status)
+    }
+
+    /// 与 [`Self::check`] 相同，但同时把非阻塞告警返回给调用方（供 `check` 表格展示）。
+    pub fn check_with_warnings(
+        &self,
+        _dict: &orion_variate::EnvDict,
+    ) -> RunResult<(CheckStatus, Vec<String>)> {
         let oml_root = self.oml_root();
         if !oml_root.exists() {
-            return Ok(CheckStatus::Miss);
+            return Ok((CheckStatus::Miss, Vec::new()));
         }
         let root_str = oml_root.to_str().ok_or_else(|| {
             RunReason::from_conf()
@@ -91,7 +99,7 @@ impl Oml {
             .with_context(root_str)
             .doing("find oml files")?;
         if oml_files.is_empty() {
-            return Ok(CheckStatus::Miss);
+            return Ok((CheckStatus::Miss, Vec::new()));
         }
         for f in &oml_files {
             ErrorHandler::check_file_not_empty(f, "OML")?;
@@ -109,7 +117,7 @@ impl Oml {
                 .to_err()
                 .with_detail(diagnostics.errors.join("\n")));
         }
-        Ok(CheckStatus::Suc)
+        Ok((CheckStatus::Suc, diagnostics.warnings))
     }
 }
 
@@ -152,6 +160,17 @@ fn validate_oml_files(oml_files: &[PathBuf]) -> OmlDiagnostics {
                         "{}: OML model '{}' declares no rule pattern and will never match a WPL rule",
                         fp.display(),
                         name
+                    ));
+                }
+
+                // 静态审计：字段名看起来是 PII，但该字段没有挂任何隐私算子。
+                for suspect in oml::core::privacy_audit::suspects(&model) {
+                    warnings.push(format!(
+                        "{}: OML model '{}': field '{}' looks like {} but has no privacy operator (mask/mask_text/hash/tokenize)",
+                        fp.display(),
+                        suspect.model,
+                        suspect.target,
+                        suspect.hint
                     ));
                 }
             }
@@ -416,6 +435,44 @@ mod tests {
         assert!(!temp.path().join("models/oml/*.oml").exists());
         // The generated example is legitimate OML and must pass validation.
         assert!(matches!(check_oml(&oml), Ok(CheckStatus::Suc)));
+    }
+
+    #[test]
+    fn unmasked_pii_field_emits_warning() {
+        let (temp, _oml) = oml_with_files(&[(
+            "pii.oml",
+            "name : pii_audit\nrule : /pii/*\n---\nmobile : chars = read(mobile) ;\n",
+        )]);
+        let files = find_conf_files(temp.path().to_str().unwrap(), WPARSE_OML_FILE).expect("files");
+        let diags = validate_oml_files(&files);
+        assert!(diags.errors.is_empty(), "{:?}", diags.errors);
+        assert!(
+            diags
+                .warnings
+                .iter()
+                .any(|w| w.contains("mobile") && w.contains("no privacy operator")),
+            "expected a PII audit warning, got {:?}",
+            diags.warnings
+        );
+    }
+
+    #[test]
+    fn masked_pii_field_emits_no_audit_warning() {
+        let (temp, _oml) = oml_with_files(&[(
+            "pii_masked.oml",
+            "name : pii_masked\nrule : /pii/*\n---\nmobile : chars = read(mobile) | mask(mobile) ;\n",
+        )]);
+        let files = find_conf_files(temp.path().to_str().unwrap(), WPARSE_OML_FILE).expect("files");
+        let diags = validate_oml_files(&files);
+        assert!(diags.errors.is_empty(), "{:?}", diags.errors);
+        assert!(
+            !diags
+                .warnings
+                .iter()
+                .any(|w| w.contains("no privacy operator")),
+            "masked field must not be flagged: {:?}",
+            diags.warnings
+        );
     }
 
     #[test]

@@ -1,4 +1,5 @@
 use crate::core::prelude::*;
+use crate::core::privacy_stats::{self as stats, ErrorKind, Outcome};
 use crate::language::{
     DEFAULT_IPV4_POOL, DEFAULT_IPV6_POOL, DEFAULT_KEY_NAME, DEFAULT_SALT_NAME, Encoding, Hash,
     HashAlgo, Mask, MaskKind, NameStyle, Tokenize,
@@ -16,6 +17,15 @@ use std::sync::{Once, OnceLock};
 use wp_model_core::model::{DataField, DataType, Value};
 
 const AES_GCM_NONCE_LEN: usize = 12;
+
+/// 按槽计数；算子未经解析期登记（`stats == None`）时不做任何事。
+///
+/// 统计必须与产出完全解耦：这里只读 `outcome`，不允许影响返回值。
+fn record(slot: Option<&'static stats::Slot>, outcome: Outcome, fragments: u64) {
+    if let Some(slot) = slot {
+        slot.record(outcome, fragments);
+    }
+}
 
 static UNSALTED_WARNED: Once = Once::new();
 static V4_POOL_MISMATCH_WARNED: Once = Once::new();
@@ -214,11 +224,13 @@ impl ValueProcessor for Mask {
         let name = in_val.get_name().to_string();
         let Some(text) = value_text(in_val.get_value()) else {
             if is_missing(in_val.get_value()) {
+                record(self.stats, Outcome::Empty, 0);
                 return in_val;
             }
-            return self.fallback(name);
+            return self.fallback(name, ErrorKind::TypeMismatch);
         };
         if text.is_empty() {
+            record(self.stats, Outcome::Empty, 0);
             return in_val;
         }
 
@@ -227,7 +239,7 @@ impl ValueProcessor for Mask {
 
         if self.kind == MaskKind::Ip {
             let Some(ip) = parse_ip(&text) else {
-                return self.fallback(name);
+                return self.fallback(name, ErrorKind::TypeMismatch);
             };
             let salt = match crate::privacy::get_secret(DEFAULT_SALT_NAME) {
                 Some(salt) => salt,
@@ -243,13 +255,14 @@ impl ValueProcessor for Mask {
                     log::error!(
                         "privacy: mask(ip) requires secret '{DEFAULT_SALT_NAME}'; refusing to emit a reversible value"
                     );
-                    return self.fallback(name);
+                    return self.fallback(name, ErrorKind::SecretMissing);
                 }
             };
             let mapped = match ip {
                 IpAddr::V4(v4) => IpAddr::V4(map_ipv4(v4, &salt, select_pool_v4(self.pool))),
                 IpAddr::V6(v6) => IpAddr::V6(map_ipv6(v6, &salt, select_pool_v6(self.pool))),
             };
+            record(self.stats, Outcome::Applied, 0);
             return DataField::from_ip(name, mapped);
         }
 
@@ -301,18 +314,20 @@ impl ValueProcessor for Mask {
             }
             MaskKind::Ip => unreachable!("handled above"),
         };
+        record(self.stats, Outcome::Applied, 0);
         DataField::from_chars(name, masked)
     }
 }
 
 impl Mask {
-    fn fallback(&self, name: String) -> DataField {
+    fn fallback(&self, name: String, reason: ErrorKind) -> DataField {
         if self.on_error == crate::language::OnError::Fail {
             log::error!(
                 "privacy: mask({}) input does not match the selected kind",
                 self.kind
             );
         }
+        record(self.stats, Outcome::Error(reason), 0);
         DataField::from_chars(name, self.placeholder().to_string())
     }
 }
@@ -362,11 +377,14 @@ impl ValueProcessor for Hash {
         let name = in_val.get_name().to_string();
         let Some(text) = value_text(in_val.get_value()) else {
             if is_missing(in_val.get_value()) {
+                record(self.stats, Outcome::Empty, 0);
                 return in_val;
             }
+            record(self.stats, Outcome::Error(ErrorKind::TypeMismatch), 0);
             return DataField::from_chars(name, "[REDACTED]");
         };
         if text.is_empty() {
+            record(self.stats, Outcome::Empty, 0);
             return in_val;
         }
         let Some(salt) = crate::privacy::get_secret(DEFAULT_SALT_NAME) else {
@@ -374,6 +392,7 @@ impl ValueProcessor for Hash {
                 "privacy: hash({}) requires secret '{DEFAULT_SALT_NAME}'; refusing to emit a keyed hash",
                 self.algo
             );
+            record(self.stats, Outcome::Error(ErrorKind::SecretMissing), 0);
             return DataField::from_chars(name, "[REDACTED]");
         };
         let raw = digest(self.algo, &salt, text.as_bytes());
@@ -384,6 +403,7 @@ impl ValueProcessor for Hash {
         if let Some(limit) = self.truncate {
             encoded = encoded.chars().take(limit).collect();
         }
+        record(self.stats, Outcome::Applied, 0);
         DataField::from_chars(name, encoded)
     }
 }
@@ -416,17 +436,21 @@ impl ValueProcessor for Tokenize {
         let name = in_val.get_name().to_string();
         let Some(text) = value_text(in_val.get_value()) else {
             if is_missing(in_val.get_value()) {
+                record(self.stats, Outcome::Empty, 0);
                 return in_val;
             }
+            record(self.stats, Outcome::Error(ErrorKind::TypeMismatch), 0);
             return DataField::from_chars(name, "[REDACTED]");
         };
         if text.is_empty() {
+            record(self.stats, Outcome::Empty, 0);
             return in_val;
         }
         let Some(key) = crate::privacy::get_secret(DEFAULT_KEY_NAME) else {
             log::error!(
                 "privacy: tokenize requires secret '{DEFAULT_KEY_NAME}'; refusing to emit a plaintext value"
             );
+            record(self.stats, Outcome::Error(ErrorKind::SecretMissing), 0);
             return DataField::from_chars(name, "[REDACTED]");
         };
         let Some(payload) = encrypt_token(&key, text.as_bytes()) else {
@@ -434,8 +458,10 @@ impl ValueProcessor for Tokenize {
                 "privacy: tokenize failed (key length must be 32 bytes for {})",
                 self.algo.name()
             );
+            record(self.stats, Outcome::Error(ErrorKind::SecretMissing), 0);
             return DataField::from_chars(name, "[REDACTED]");
         };
+        record(self.stats, Outcome::Applied, 0);
         DataField::from_chars(
             name,
             format!("{}{}", self.prefix, URL_SAFE_NO_PAD.encode(payload)),
@@ -796,5 +822,388 @@ x : ip = read(x) | mask(ip, keep_last:2) ;
         let v6: Ipv6Net = "2001:db8::/32".parse().expect("v6 pool");
         let out = map_ipv6("2001:4860:4860::8888".parse().expect("v6"), salt, v6);
         assert_eq!(out.to_string(), "2001:db8:c6e1:cdef:74f:e78:ca8:b9b6");
+    }
+
+    // ------------------------------------------------------------------
+    // privacy_stats：算子实际计数
+    // ------------------------------------------------------------------
+
+    use crate::core::ValueProcessor;
+    use crate::core::privacy_stats::{self as stats, Op as StatsOp, SlotSnapshot, TEST_LOCK};
+    use crate::language::{Mask, MaskKind};
+
+    async fn stats_guard() -> tokio::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.lock().await;
+        stats::reset_for_tests();
+        guard
+    }
+
+    fn take(model: &str, op: StatsOp, kind: &str) -> SlotSnapshot {
+        stats::take_by(model, op, kind).expect("stats slot should be registered")
+    }
+
+    /// 解析期登记的真实模型名（而不是 `<unknown>`）应该被算子拿到。
+    async fn run_stats(
+        oml: &str,
+        src: DataRecord,
+        model: &str,
+        op: StatsOp,
+        kind: &str,
+    ) -> (DataRecord, SlotSnapshot) {
+        let dst = run(oml, src).await;
+        (dst, take(model, op, kind))
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_mask_counts_applied_with_model_name() {
+        let _g = stats_guard().await;
+        let (dst, snap) = run_stats(
+            "name : stats_mask_applied\n---\nm : chars = read(m) | mask(mobile) ;\n",
+            record(&[("m", "13800138000")]),
+            "stats_mask_applied",
+            StatsOp::Mask,
+            "mobile",
+        )
+        .await;
+        assert_eq!(text_field(&dst, "m"), "*******8000");
+        assert_eq!(snap.applied, 1);
+        assert_eq!(snap.fragments, 0, "whole-value masking has no fragments");
+        assert_eq!(snap.handled(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_mask_errors_are_tagged_by_reason() {
+        let _g = stats_guard().await;
+        // 非 IP 输入命中不了 kind → fail-closed 替换。
+        let (dst, snap) = run_stats(
+            "name : stats_mask_mismatch\n---\nm : chars = read(m) | mask(ip, allow_unsalted:true) ;\n",
+            record(&[("m", "not-an-ip")]),
+            "stats_mask_mismatch",
+            StatsOp::Mask,
+            "ip",
+        )
+        .await;
+        assert_eq!(text_field(&dst, "m"), "[REDACTED]");
+        assert_eq!(snap.error_type_mismatch, 1);
+        assert_eq!(snap.applied, 0);
+        assert_eq!(snap.handled(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_mask_empty_input_is_counted_as_empty() {
+        let _g = stats_guard().await;
+        let (_dst, snap) = run_stats(
+            "name : stats_mask_empty\n---\nm : chars = read(m) | mask(mobile) ;\n",
+            record(&[("m", "")]),
+            "stats_mask_empty",
+            StatsOp::Mask,
+            "mobile",
+        )
+        .await;
+        assert_eq!(snap.empty, 1);
+        assert_eq!(snap.applied, 0);
+        assert_eq!(snap.handled(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_mask_text_counts_fragments() {
+        let _g = stats_guard().await;
+        let (dst, snap) = run_stats(
+            "name : stats_scan\n---\nlog : chars = read(log) | mask_text(mobile) ;\n",
+            record(&[("log", "a=13800138000 b=13900139000 c=13700137000")]),
+            "stats_scan",
+            StatsOp::MaskText,
+            "mobile",
+        )
+        .await;
+        assert!(text_field(&dst, "log").contains("***"));
+        assert_eq!(snap.applied, 1);
+        assert_eq!(snap.fragments, 3);
+        assert_eq!(snap.no_match, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_mask_text_no_match_is_idempotent() {
+        let _g = stats_guard().await;
+        let (dst, first) = run_stats(
+            "name : stats_scan_none\n---\nlog : chars = read(log) | mask_text(mobile) ;\n",
+            record(&[("log", "no numbers here")]),
+            "stats_scan_none",
+            StatsOp::MaskText,
+            "mobile",
+        )
+        .await;
+        assert_eq!(text_field(&dst, "log"), "no numbers here");
+        assert_eq!(first.no_match, 1);
+        assert_eq!(first.applied, 0);
+        assert_eq!(first.fragments, 0);
+
+        // 已脱敏文本再扫一次 → no_match，不会重复计入 applied。
+        let (_, second) = run_stats(
+            "name : stats_scan_none\n---\nlog : chars = read(log) | mask_text(mobile) ;\n",
+            record(&[("log", "a=13800138000")]),
+            "stats_scan_none",
+            StatsOp::MaskText,
+            "mobile",
+        )
+        .await;
+        assert_eq!(second.applied, 1);
+        let (again, third) = run_stats(
+            "name : stats_scan_none\n---\nlog : chars = read(log) | mask_text(mobile) ;\n",
+            record(&[("log", "a=*******8000")]),
+            "stats_scan_none",
+            StatsOp::MaskText,
+            "mobile",
+        )
+        .await;
+        assert_eq!(text_field(&again, "log"), "a=*******8000");
+        assert_eq!(third.applied, 0, "re-scanning masked text is a no-op");
+        assert_eq!(third.no_match, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_hash_and_tokenize_are_counted() {
+        let _guard = DEFAULT_SECRET_LOCK.lock().await;
+        let _g = stats_guard().await;
+        set_secret_str("pii_salt", "unit-stats-salt");
+        set_secret_str("pii_key", "0123456789abcdef0123456789abcdef");
+
+        let (dst, hash) = run_stats(
+            "name : stats_hash\n---\nu : chars = read(u) | hash(sha256) ;\n",
+            record(&[("u", "u-1001")]),
+            "stats_hash",
+            StatsOp::Hash,
+            "sha256",
+        )
+        .await;
+        assert_ne!(text_field(&dst, "u"), "u-1001");
+        assert_eq!(hash.applied, 1);
+        assert_eq!(
+            hash.fragments, 0,
+            "whole-value hash never reports fragments"
+        );
+
+        let (_dst, token) = run_stats(
+            "name : stats_token\n---\nu : chars = read(u) | tokenize() ;\n",
+            record(&[("u", "u-1001")]),
+            "stats_token",
+            StatsOp::Tokenize,
+            "aes_gcm",
+        )
+        .await;
+        assert_eq!(token.applied, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_missing_secret_is_counted_as_error() {
+        let _guard = DEFAULT_SECRET_LOCK.lock().await;
+        let _g = stats_guard().await;
+        set_secret_str("pii_salt", "");
+        let (_dst, snap) = run_stats(
+            "name : stats_hash_nosecret\n---\nu : chars = read(u) | hash(sha256) ;\n",
+            record(&[("u", "u-1001")]),
+            "stats_hash_nosecret",
+            StatsOp::Hash,
+            "sha256",
+        )
+        .await;
+        assert_eq!(snap.error_secret_missing, 1);
+        assert_eq!(snap.applied, 0);
+        assert_eq!(snap.handled(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_outcomes_sum_to_calls() {
+        let _g = stats_guard().await;
+        let oml = "name : stats_sum\n---\nm : chars = read(m) | mask(mobile) ;\n";
+        let mut total = 0u64;
+        for value in ["13800138000", "", "13800138001"] {
+            let (_, snap) = run_stats(
+                oml,
+                record(&[("m", value)]),
+                "stats_sum",
+                StatsOp::Mask,
+                "mobile",
+            )
+            .await;
+            total += snap.handled();
+        }
+        assert_eq!(total, 3, "every call must land in exactly one outcome");
+    }
+
+    fn stats_guard_blocking() -> tokio::sync::MutexGuard<'static, ()> {
+        let guard = TEST_LOCK.blocking_lock();
+        stats::reset_for_tests();
+        guard
+    }
+
+    #[test]
+    fn stats_composite_value_is_type_mismatch() {
+        use wp_model_core::model::types::value::ObjectValue;
+        let _g = stats_guard_blocking();
+        let mut op = Mask::new(MaskKind::Company);
+        op.stats = Some(stats::declare(
+            stats::UNKNOWN_MODEL,
+            StatsOp::Mask,
+            MaskKind::Company.name(),
+        ));
+        let out = op.value_cacu(DataField::from_obj("company", ObjectValue::default()));
+        assert_eq!(format!("{}", out.get_value()), "[REDACTED]");
+        let snap = take(stats::UNKNOWN_MODEL, StatsOp::Mask, "company");
+        assert_eq!(snap.error_type_mismatch, 1);
+        assert_eq!(snap.applied, 0);
+        assert_eq!(snap.handled(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_mask_on_error_fail_still_counts_and_placeholder() {
+        let _guard = DEFAULT_SECRET_LOCK.lock().await;
+        let _g = stats_guard().await;
+        set_secret_str("pii_salt", "");
+        let (dst, snap) = run_stats(
+            "name : stats_mask_on_error_fail\n---\nm : chars = read(m) | mask(ip, allow_unsalted:true, on_error:fail) ;\n",
+            record(&[("m", "not-an-ip")]),
+            "stats_mask_on_error_fail",
+            StatsOp::Mask,
+            "ip",
+        )
+        .await;
+        assert_eq!(text_field(&dst, "m"), "[REDACTED]");
+        assert_eq!(snap.error_type_mismatch, 1);
+        assert_eq!(snap.handled(), 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_mask_text_ip_without_salt_is_error_with_fragments() {
+        let _guard = DEFAULT_SECRET_LOCK.lock().await;
+        let _g = stats_guard().await;
+        set_secret_str("pii_salt", "");
+        let (dst, snap) = run_stats(
+            "name : stats_scan_ip_nosalt\n---\nlog : chars = read(log) | mask_text(ip) ;\n",
+            record(&[("log", "from 203.0.113.5 to 198.51.100.7")]),
+            "stats_scan_ip_nosalt",
+            StatsOp::MaskText,
+            "ip",
+        )
+        .await;
+        // 无盐时只能替换成占位符：按 fail-closed 归类，但片段数照记。
+        assert_eq!(text_field(&dst, "log"), "from [REDACTED] to [REDACTED]");
+        assert_eq!(snap.error_secret_missing, 1);
+        assert_eq!(snap.applied, 0);
+        assert_eq!(snap.fragments, 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_mask_text_ip_allow_unsalted_is_applied() {
+        let _guard = DEFAULT_SECRET_LOCK.lock().await;
+        let _g = stats_guard().await;
+        set_secret_str("pii_salt", "");
+        let (_dst, snap) = run_stats(
+            "name : stats_scan_ip_unsalted\n---\nlog : chars = read(log) | mask_text(ip, allow_unsalted:true) ;\n",
+            record(&[("log", "from 203.0.113.5")]),
+            "stats_scan_ip_unsalted",
+            StatsOp::MaskText,
+            "ip",
+        )
+        .await;
+        assert_eq!(snap.applied, 1);
+        assert_eq!(snap.fragments, 1);
+        assert_eq!(snap.error_secret_missing, 0);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_object_inner_pipe_is_counted() {
+        let _guard = DEFAULT_SECRET_LOCK.lock().await;
+        let _g = stats_guard().await;
+        set_secret_str("pii_salt", "unit-obj-salt");
+        let (_dst, snap) = run_stats(
+            "name : stats_obj\n---\nsummary : obj = object {\n  s_ip : ip = read(src_ip) | mask(ip) ;\n};\n",
+            record(&[("src_ip", "203.0.113.5")]),
+            "stats_obj",
+            StatsOp::Mask,
+            "ip",
+        )
+        .await;
+        assert_eq!(snap.applied, 1);
+        assert_eq!(snap.handled(), 1);
+    }
+
+    /// 再扫一次已脱敏文本：输出不变，必须记 `no_match` 而不是重复计入 `applied`/`fragments`。
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_mask_text_pii_rescan_is_no_match() {
+        let _g = stats_guard().await;
+        let oml = "name : stats_rescan_pii\n---\nlog : chars = read(log) | mask_text(pii) ;\n";
+        let src = "user=alice password=Dayu@1234 mobile=13800138000 mail=zhangsan@example.com";
+        let (first, s1) = run_stats(
+            oml,
+            record(&[("log", src)]),
+            "stats_rescan_pii",
+            StatsOp::MaskText,
+            "pii",
+        )
+        .await;
+        assert_eq!(s1.applied, 1);
+        assert_eq!(s1.fragments, 3, "password + mobile + mail");
+
+        let masked = text_field(&first, "log");
+        let (_again, s2) = run_stats(
+            oml,
+            record(&[("log", &masked)]),
+            "stats_rescan_pii",
+            StatsOp::MaskText,
+            "pii",
+        )
+        .await;
+        assert_eq!(s2.applied, 0, "re-scanning masked text must not re-count");
+        assert_eq!(s2.fragments, 0);
+        assert_eq!(s2.no_match, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_mask_text_domain_rescan_is_no_match() {
+        let _g = stats_guard().await;
+        let oml =
+            "name : stats_rescan_domain\n---\nlog : chars = read(log) | mask_text(domain) ;\n";
+        let (first, s1) = run_stats(
+            oml,
+            record(&[("log", "host api.example.com port 443")]),
+            "stats_rescan_domain",
+            StatsOp::MaskText,
+            "domain",
+        )
+        .await;
+        assert_eq!(text_field(&first, "log"), "host ***.example.com port 443");
+        assert_eq!(s1.applied, 1);
+        assert_eq!(s1.fragments, 1);
+
+        let (_again, s2) = run_stats(
+            oml,
+            record(&[("log", &text_field(&first, "log"))]),
+            "stats_rescan_domain",
+            StatsOp::MaskText,
+            "domain",
+        )
+        .await;
+        assert_eq!(s2.applied, 0);
+        assert_eq!(s2.fragments, 0);
+        assert_eq!(s2.no_match, 1);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stats_batch_target_counts_every_matched_field() {
+        let _g = stats_guard().await;
+        let (_dst, snap) = run_stats(
+            "name : stats_batch\n---\n*_mail : chars = read() | mask(mail) ;\n",
+            record(&[
+                ("a_mail", "alice@example.com"),
+                ("b_mail", "bob@example.com"),
+            ]),
+            "stats_batch",
+            StatsOp::Mask,
+            "mail",
+        )
+        .await;
+        assert_eq!(snap.applied, 2, "one count per matched target field");
+        assert_eq!(snap.handled(), 2);
     }
 }

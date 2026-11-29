@@ -206,9 +206,12 @@ fn evaluate_target(
     }
 
     if comps.oml {
-        row.oml = match project.oml().check(dict) {
-            Ok(check_status) => match check_status {
-                CheckStatus::Suc => Cell::success(),
+        row.oml = match project.oml().check_with_warnings(dict) {
+            Ok((check_status, warnings)) => match check_status {
+                CheckStatus::Suc if warnings.is_empty() => Cell::success(),
+                CheckStatus::Suc => {
+                    Cell::success_with_warnings(format!("{} 条提示", warnings.len()), warnings)
+                }
                 CheckStatus::Miss => Cell::success_with_message("OML 文件缺失".to_string()),
                 CheckStatus::Error => Cell::failure("OML 检查错误".to_string()),
             },

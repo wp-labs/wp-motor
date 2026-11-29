@@ -22,11 +22,23 @@ use crate::stat::{MonRecv, MonSend};
 use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, RefreshKind, System};
 use wp_error::run_error::RunResult;
 use wp_log::{info_ctrl, warn_ctrl};
+use wp_model_core::model::{DataField, DataRecord};
 use wp_stat::StatStage;
 use wp_stat::StatTarget;
 
 const MONITOR_CHANNEL_CAP: usize = 4096;
 const ENABLE_BACKLOG_JUDGEMENT: bool = false;
+
+/// 隐私统计的指标族名（与 `wp-connectors` 里的注册名一致）。
+const PRIVACY_OP_METRIC: &str = "oml_privacy_handled_total";
+const PRIVACY_FRAGMENTS_METRIC: &str = "oml_privacy_fragments_total";
+const PRIVACY_OP_DIMS: [&str; 5] = ["wp_oml_name", "op", "kind", "outcome", "reason"];
+const PRIVACY_FRAGMENT_DIMS: [&str; 3] = ["wp_oml_name", "op", "kind"];
+/// 维度基数闸（与 `wp-oml` 的 MAX_SLOTS 同数，约束不同的资源）。
+/// `StatCollector` 实际保留 `max × 2` 行，因此 ≤ 约 800 个槽时 0 值行不会被截断。
+const PRIVACY_DIM_MAX: usize = 1024;
+/// 统计记录里的 `target` 字段。
+const PRIVACY_TARGET: &str = "oml_privacy";
 
 #[derive(Clone, Default)]
 pub struct MonitorSinkHandle {
@@ -114,6 +126,31 @@ impl ActorMonitor {
                 max: 256,
             }],
         );
+        // OML 隐私算子计数：与 __sink 同理，常开且不读 [[stat.*]] 配置。
+        // 一个 StatReq 一个指标族（Collector 不能按族区分计数）。
+        let mut privacy_op_stat = MetricCollectors::new(
+            "__privacy".to_string(),
+            vec![StatReq {
+                stage: StatStage::Privacy,
+                name: PRIVACY_OP_METRIC.to_string(),
+                target: StatTarget::All,
+                collect: PRIVACY_OP_DIMS.iter().map(|d| d.to_string()).collect(),
+                max: PRIVACY_DIM_MAX,
+            }],
+        );
+        let mut privacy_frag_stat = MetricCollectors::new(
+            "__privacy".to_string(),
+            vec![StatReq {
+                stage: StatStage::Privacy,
+                name: PRIVACY_FRAGMENTS_METRIC.to_string(),
+                target: StatTarget::All,
+                collect: PRIVACY_FRAGMENT_DIMS
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect(),
+                max: PRIVACY_DIM_MAX,
+            }],
+        );
         let mut run_ctrl = TaskController::new("monitor", self.cmd_r.clone(), None);
         info_ctrl!(
             "monitor loop started (stat_sec={}, stat_print={})",
@@ -172,6 +209,11 @@ impl ActorMonitor {
                         merge_collectors_to_slice(&mut runtime_stat, &mut wparse_stat.slice);
                     }
                     drain_sink_error_stats(&mut sink_drop_stat, &mut wparse_stat.slice);
+                    export_privacy_stats(
+                        &mut privacy_op_stat,
+                        &mut privacy_frag_stat,
+                        &mut wparse_stat.slice,
+                    );
                     if ENABLE_BACKLOG_JUDGEMENT {
                         emit_backlog_judgement(&wparse_stat.slice, snapshot, self.stat_print);
                     }
@@ -231,6 +273,12 @@ impl ActorMonitor {
             merge_collectors_to_slice(&mut runtime_stat, &mut wparse_stat.slice);
         }
         drain_sink_error_stats(&mut sink_drop_stat, &mut wparse_stat.slice);
+        // 退出前把尾部窗口并入总计：只影响打印/汇总，最终一窗不额外推送（与其它统计一致）。
+        export_privacy_stats(
+            &mut privacy_op_stat,
+            &mut privacy_frag_stat,
+            &mut wparse_stat.slice,
+        );
         if ENABLE_BACKLOG_JUDGEMENT {
             emit_backlog_judgement(&wparse_stat.slice, snapshot, self.stat_print);
         }
@@ -263,6 +311,39 @@ fn merge_collectors_to_slice(
     for collector in collectors.items.iter_mut() {
         slice.merge_slice(ReportVariant::Stat(collector.collect_stat()));
     }
+}
+
+/// 把 OML 隐私算子的增量叠进统计管道。
+///
+/// 与 `runtime_counters` 的分工完全同构：进程级 atomic → 快照 → 灌进 `MetricCollectors`。
+/// 0 值行也要写：只有这样才能让「已声明但本窗口没跑」在指标上表现为稳定的 0 线。
+fn export_privacy_stats(
+    op_stat: &mut MetricCollectors,
+    frag_stat: &mut MetricCollectors,
+    slice: &mut crate::stat::metric_set::MetricSet,
+) {
+    let snapshots = oml::core::privacy_stats::snapshot();
+    if snapshots.is_empty() {
+        return;
+    }
+    for snap in snapshots {
+        let base = DataRecord::from(vec![
+            DataField::from_chars("wp_oml_name", snap.model.as_ref()),
+            DataField::from_chars("op", snap.op.name()),
+            DataField::from_chars("kind", snap.kind),
+        ]);
+        for row in snap.rows() {
+            let mut dim = base.clone();
+            dim.append(DataField::from_chars("outcome", row.outcome));
+            dim.append(DataField::from_chars("reason", row.reason));
+            op_stat.record_task_record_n(PRIVACY_TARGET, &dim, u64_to_usize(row.count));
+        }
+        if snap.op.supports_scan() {
+            frag_stat.record_task_record_n(PRIVACY_TARGET, &base, u64_to_usize(snap.fragments));
+        }
+    }
+    merge_collectors_to_slice(op_stat, slice);
+    merge_collectors_to_slice(frag_stat, slice);
 }
 
 /// 把丢弃的窗口增量写进统计表，并输出一行带最近错误的汇总。
@@ -299,6 +380,166 @@ mod tests {
     use tokio::sync::mpsc;
     use tokio::time::Duration;
     use wp_stat::{StatRecorder, StatReq, StatTarget};
+
+    /// 多个用例都会 drain 进程级隐私计数注册表，必须串行。
+    static PRIVACY_STATS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    #[tokio::test]
+    async fn privacy_stats_export_keeps_zero_lines() {
+        use oml::core::privacy_stats::{self, Op, Outcome};
+        use wp_stat::SliceMetrics;
+
+        let _g = PRIVACY_STATS_LOCK.lock().await;
+        // 注册表是进程级共享的：用独占模型名，不与其他用例交叉。
+        let model = "monitor_privacy_zero_line";
+        let slot = privacy_stats::declare(model, Op::MaskText, "pii");
+        slot.record(Outcome::Applied, 3);
+        slot.record(Outcome::NoMatch, 0);
+
+        let mut op_stat = privacy_op_collectors();
+        let mut frag_stat = privacy_fragment_collectors();
+        let mut slice = crate::stat::metric_set::MetricSet::default();
+
+        export_privacy_stats(&mut op_stat, &mut frag_stat, &mut slice);
+
+        let op_report = slice
+            .units()
+            .iter()
+            .find(|r| r.get_name() == PRIVACY_OP_METRIC)
+            .expect("handled report is exported");
+        let key = |outcome: &str, reason: &str| {
+            format!("{PRIVACY_TARGET}@{model},mask_text,pii,{outcome},{reason}")
+        };
+        let row_total = |outcome: &str, reason: &str| {
+            op_report
+                .get_data()
+                .iter()
+                .find(|r| r.slices_key() == key(outcome, reason))
+                .map(|r| r.get_total())
+                .unwrap_or_else(|| panic!("row {outcome}/{reason} should exist"))
+        };
+        // `applied` 计的是「值次数」，片段数在另一条指标里。
+        assert_eq!(row_total("applied", "none"), 1);
+        assert_eq!(row_total("no_match", "none"), 1);
+        // 0 值行也要存在：否则面板上看不到「配了但没跑」。
+        assert_eq!(row_total("empty", "none"), 0);
+        assert_eq!(row_total("error", "type_mismatch"), 0);
+        assert_eq!(row_total("error", "secret_missing"), 0);
+        // 同一测试二进制里其它用例解析的 OML 也会声明槽并被本快照带出，
+        // 因此这里只看带本模型名的行。
+        let prefix = format!("{PRIVACY_TARGET}@{model},");
+        let mine = op_report
+            .get_data()
+            .iter()
+            .filter(|r| r.slices_key().starts_with(&prefix))
+            .count();
+        assert_eq!(mine, 5, "mask_text exports five outcome/reason rows");
+
+        let frag_report = slice
+            .units()
+            .iter()
+            .find(|r| r.get_name() == PRIVACY_FRAGMENTS_METRIC)
+            .expect("fragments report is exported");
+        let frag = frag_report
+            .get_data()
+            .iter()
+            .find(|r| r.slices_key() == format!("{PRIVACY_TARGET}@{model},mask_text,pii"))
+            .expect("fragments row");
+        assert_eq!(frag.get_total(), 3);
+    }
+
+    /// 完整回路：OML 解析（声明槽）→ 算子求值（计数）→ monitor 导出（记录）。
+    ///
+    /// 这是唯一一个跨「解析期 / 运行期 / 导出」的回环用例：其它用例只覆其中一段。
+    #[tokio::test]
+    async fn privacy_stats_end_to_end_from_oml_to_records() {
+        use oml::core::AsyncDataTransformer;
+        use wp_knowledge::cache::FieldQueryCache;
+        use wp_stat::SliceMetrics;
+
+        let _g = PRIVACY_STATS_LOCK.lock().await;
+        let oml_src = r#"
+name : monitor_privacy_e2e
+---
+mobile : chars = read(mobile) | mask(mobile) ;
+log    : chars = read(log) | mask_text(pii) ;
+"#;
+        let mut data: &str = oml_src;
+        let model = oml::parser::oml_parse_raw(&mut data)
+            .await
+            .expect("parse oml");
+        let src = DataRecord::from(vec![
+            DataField::from_chars("mobile", "13800138000"),
+            DataField::from_chars("log", "mail=alice@example.com"),
+        ]);
+        let mut cache = FieldQueryCache::default();
+        let _out = model.transform_ref_async(&src, &mut cache).await;
+
+        let mut op_stat = privacy_op_collectors();
+        let mut frag_stat = privacy_fragment_collectors();
+        let mut slice = crate::stat::metric_set::MetricSet::default();
+        export_privacy_stats(&mut op_stat, &mut frag_stat, &mut slice);
+
+        let op_report = slice
+            .units()
+            .iter()
+            .find(|r| r.get_name() == PRIVACY_OP_METRIC)
+            .expect("handled report");
+        let row_total = |op: &str, kind: &str, outcome: &str| {
+            let key = format!("{PRIVACY_TARGET}@monitor_privacy_e2e,{op},{kind},{outcome},none");
+            op_report
+                .get_data()
+                .iter()
+                .find(|r| r.slices_key() == key)
+                .map(|r| r.get_total())
+                .unwrap_or_else(|| panic!("missing row {key}"))
+        };
+        assert_eq!(row_total("mask", "mobile", "applied"), 1);
+        assert_eq!(row_total("mask_text", "pii", "applied"), 1);
+
+        let frag_report = slice
+            .units()
+            .iter()
+            .find(|r| r.get_name() == PRIVACY_FRAGMENTS_METRIC)
+            .expect("fragments report");
+        let frag = frag_report
+            .get_data()
+            .iter()
+            .find(|r| {
+                r.slices_key() == format!("{PRIVACY_TARGET}@monitor_privacy_e2e,mask_text,pii")
+            })
+            .expect("fragments row");
+        assert_eq!(frag.get_total(), 1, "one mail fragment");
+    }
+
+    fn privacy_op_collectors() -> MetricCollectors {
+        MetricCollectors::new(
+            "__privacy".to_string(),
+            vec![StatReq {
+                stage: StatStage::Privacy,
+                name: PRIVACY_OP_METRIC.to_string(),
+                target: StatTarget::All,
+                collect: PRIVACY_OP_DIMS.iter().map(|d| d.to_string()).collect(),
+                max: PRIVACY_DIM_MAX,
+            }],
+        )
+    }
+
+    fn privacy_fragment_collectors() -> MetricCollectors {
+        MetricCollectors::new(
+            "__privacy".to_string(),
+            vec![StatReq {
+                stage: StatStage::Privacy,
+                name: PRIVACY_FRAGMENTS_METRIC.to_string(),
+                target: StatTarget::All,
+                collect: PRIVACY_FRAGMENT_DIMS
+                    .iter()
+                    .map(|d| d.to_string())
+                    .collect(),
+                max: PRIVACY_DIM_MAX,
+            }],
+        )
+    }
 
     #[test]
     fn sink_drop_stats_are_exported_per_window() {
