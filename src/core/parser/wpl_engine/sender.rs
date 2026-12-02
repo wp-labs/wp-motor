@@ -17,6 +17,27 @@ use wp_error::error_handling::{ErrorHandlingStrategy, sys_robust_mode};
 use wp_model_core::raw::RawData;
 use wpl::{PkgID, WparseError, WparseReason, WparseResult};
 
+/// Pick one replica per distinct sink group.
+///
+/// `outputs` may contain several replicas of the same group (`parallel > 1`).
+/// Within a group we rotate over replicas using `base`; across groups every
+/// group gets exactly one copy, so neither replicas nor groups see duplicates.
+fn dispatch_targets(outputs: &[SinkGroupAgent], base: usize) -> Vec<usize> {
+    let mut groups: Vec<(&str, Vec<usize>)> = Vec::new();
+    for (idx, out) in outputs.iter().enumerate() {
+        let name = out.conf().name();
+        match groups.iter_mut().find(|(n, _)| *n == name.as_str()) {
+            Some((_, replicas)) => replicas.push(idx),
+            None => groups.push((name.as_str(), vec![idx])),
+        }
+    }
+    groups
+        .into_iter()
+        .enumerate()
+        .map(|(group_idx, (_, replicas))| replicas[base.wrapping_add(group_idx) % replicas.len()])
+        .collect()
+}
+
 impl WplEngine {
     /// 发送批量处理后的数据
     pub async fn send_batched_data(&self, data: ParsedDatSet) -> WparseResult<()> {
@@ -76,14 +97,22 @@ impl WplEngine {
             // 查找对应的 pipeline
             for wpl_line in self.pipelines.pipelines() {
                 if wpl_line.wpl_key() == &wpl_key {
-                    let endp = wpl_line.get_rolled_end().clone();
-
                     // 更新所有记录的元数据
                     let proc_meta = crate::sinks::ProcMeta::WplName(wpl_key.clone());
                     package.update_meta(proc_meta);
 
-                    // 发送批量数据
-                    self.sink_batch(&endp, package).await?;
+                    // 一个 rule 可能因 item 级订阅绑定多个 sink_group：
+                    // 每个组投一份；同一组的 parallel 副本之间轮转。
+                    let base = wpl_line.next_dispatch_seq();
+                    let targets = dispatch_targets(wpl_line.output(), base);
+                    if let Some((last, rest)) = targets.split_last() {
+                        for &idx in rest {
+                            self.sink_batch(wpl_line.output()[idx].end_point(), package.clone())
+                                .await?;
+                        }
+                        self.sink_batch(wpl_line.output()[*last].end_point(), package)
+                            .await?;
+                    }
                     break;
                 }
             }
@@ -223,5 +252,41 @@ impl WplEngine {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::facade::test_helpers::SinkTerminal;
+    use crate::sinks::SinkGroupAgent;
+    use wp_conf::structure::{FlexGroup, SinkGroupConf};
+
+    fn agent(group: &str) -> SinkGroupAgent {
+        SinkGroupAgent::new(
+            SinkGroupConf::Flexi(FlexGroup::test_new(group, "/r")),
+            SinkTerminal::null(),
+        )
+    }
+
+    #[test]
+    fn dispatch_targets_rotates_replicas_within_one_group() {
+        let outputs = vec![agent("g"), agent("g")];
+        assert_eq!(dispatch_targets(&outputs, 0), vec![0]);
+        assert_eq!(dispatch_targets(&outputs, 1), vec![1]);
+        assert_eq!(dispatch_targets(&outputs, 2), vec![0]);
+    }
+
+    #[test]
+    fn dispatch_targets_sends_one_copy_per_group() {
+        let outputs = vec![agent("a"), agent("a"), agent("b")];
+        assert_eq!(dispatch_targets(&outputs, 0), vec![0, 2]);
+        assert_eq!(dispatch_targets(&outputs, 1), vec![1, 2]);
+        assert_eq!(dispatch_targets(&outputs, 2), vec![0, 2]);
+    }
+
+    #[test]
+    fn dispatch_targets_handles_empty_output() {
+        assert!(dispatch_targets(&[], 0).is_empty());
     }
 }

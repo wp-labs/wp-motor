@@ -193,19 +193,21 @@ impl ResManager {
             }
 
             for loaded in confs {
-                let mut conf = loaded.conf;
-                // 现有的方法正确处理 FlexGroup rule 和 oml 字段
-                self.update_sink_rule_index(&wpl_index, &mut conf);
+                let conf = loaded.conf;
+                self.update_sink_rule_index(&wpl_index, &conf);
                 self.update_sink_mdl_index(&conf);
                 sink_route.add_route(conf.sink_group);
             }
+            // 模型归属确定后再建 OML 的 rule→sink 绑定：
+            // 同一 set 的不同 item 可以分属不同 group，所以一个 rule 允许多个 owner。
+            self.rebuild_oml_rule_bindings(&wpl_index);
 
-            // 一个 set 是订阅单元，只能属于一个 group；`set` + `set.item` 跨组绑定
-            // 会把 item 拆到两个 group，运行期会静默漏跑。
+            // 不同 item 可以分属不同 group；同一个 item 被投递到两个 group 才会漏/重。
             let split_sets = find_split_sets(self);
             for split in &split_sets {
                 error_ctrl!(
-                    "oml set '{}' is bound to multiple sink_groups [{}]; one set must belong to exactly one group",
+                    "oml item '{}' of set '{}' is bound to multiple sink_groups [{}]; one item can only be delivered to one group",
+                    split.item,
                     split.set,
                     split.sinks.join(", ")
                 );
@@ -213,7 +215,8 @@ impl ResManager {
             if deny_duplicate_oml && !split_sets.is_empty() {
                 let first = &split_sets[0];
                 return Err(RunReason::core_conf().to_err().with_detail(format!(
-                    "oml set '{}' is bound to multiple sink_groups [{}]; fix the config or disable [validate].deny_duplicate_oml",
+                    "oml item '{}' of set '{}' is bound to multiple sink_groups [{}]; fix the config or disable [validate].deny_duplicate_oml",
+                    first.item,
                     first.set,
                     first.sinks.join(", ")
                 )));

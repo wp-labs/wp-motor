@@ -10,7 +10,7 @@
 | 阶段 | 状态 | 说明 |
 |---|---|---|
 | P0 | ✅ 已完成 | `[[key]]`、`OmlSet`/`OmlItem`、set 级 `static`、`---` 整行化、`rule`/`name` 字符集修复；`wp-oml` 397 个 lib 测试通过 |
-| P1 | ✅ 已完成 | `OmlSet::load`、set/item 索引、`sink_mdl_relation` item 级、`alloc_sink_res` 按 set 聚合、`wproj check` 整文件校验、`SplitOmlSet` 冲突检测 |
+| P1 | ✅ 已完成 | `OmlSet::load`、set/item 索引、`sink_mdl_relation` item 级、`alloc_sink_res` 按 set 聚合、`wproj check` 整文件校验；set 内不同 item 可分属不同 group |
 | P2 | ✅ 已完成 | `get_match_set`（仍单 set）+ item fan-out、per-item 失败隔离、`wp_oml_name` 限定名 |
 | P3 | ✅ 核心完成 | tree-sitter-oml 文法/formatter/queries/docs/示例已完成；`wp-station` / `wp-editor` 按项目决定不在本次范围 |
 
@@ -34,7 +34,7 @@ P3 说明：
 
 | 闸门 | 数据结构 | 语义 | 位置 |
 |------|---------|------|------|
-| rule → sink group | `rule_sink_idx: HashMap<RuleKey, (SinkID, String)>` | 一条 rule 只存一个订阅组 | `src/resources/indexing/rule_index.rs` |
+| rule → sink group | `rule_sink_idx: HashMap<RuleKey, Vec<RuleSinkBinding>>` | 一条 rule 可绑定多个组（按 item 分发） | `src/resources/indexing/rule_index.rs` |
 | rule → model | `rule_mdl_relation: HashMap<RuleKey, (ModelName, String)>` | 一条 rule 只存一个模型 | `src/resources/core/manager/res_manager.rs` |
 | model → sink group | `mdl_sink_map: HashMap<ModelName, (SinkID, String)>` | 一个模型只属于一个组 | `src/resources/core/manager/indexing.rs` |
 | 执行期选模型 | `get_match_oml` 首次命中即返回 | 只跑一个模型 | `src/sinks/routing/dispatcher/oml.rs` |
@@ -55,7 +55,7 @@ P3 说明：
 |---|---|---|
 | I1 | 一条 WPL rule 只被**一个 set** 订阅 | `rule_sink_db` 仍单值；set 间最长匹配、等长报错 |
 | I2 | 一个 set 可含 N 个 item，各自产出输出 | `set → items` 1:N |
-| I3 | item 只在**拥有该 rule 的 group 内**投影 | rule → group 1:1 不变 |
+| I3 | 一条 rule 的数据可按 item 分发到**多个 group** | rule → group 允许 1:N，但每个 item 只能属于一个 group |
 | I4 | 旧 `.oml` 文件行为完全不变 | 无 `[[` → 隐式单 item，限定名 = set 名 |
 | I5 | 输出可区分、可统计 | `wp_oml_name` = 限定名，可选 `wp_oml_set` |
 
@@ -65,22 +65,22 @@ P3 说明：
 
 ```mermaid
 flowchart TD
-    A[WPL rule 解析] --> B[rule_sink_db: 唯一 sink group]
-    B --> C[该 group 的 ResolvedSet 列表]
+    A[WPL rule 解析] --> B[rule_sink_db: 该 rule 的所有 owner group]
+    B --> C[各 group 的 ResolvedSet 列表]
     C --> D{set.rules 匹配 rule?}
-    D -->|命中唯一 set| E[按 group 的 ItemSelection 投影]
+    D -->|命中唯一 set| E[按该 group 的 ItemSelection 投影]
     E --> F[item 1 transform]
     E --> G[item 2 transform]
     E --> H[item N transform]
     F --> I[输出 meta = set.item1]
     G --> J[输出 meta = set.item2]
     H --> K[输出 meta = set.itemN]
-    I --> L[group 内各 sink 按 cond 分发]
+    I --> L[各组内 sink 按 cond 分发]
     J --> L
     K --> L
 ```
 
-关键：**set 选择仍是单值**（I1），**item 执行是 1:N**（I2），**item 投影范围限定在拥有该 rule 的 group**（I3）。
+关键：**set 选择仍是单值**（I1），**item 执行是 1:N**（I2），**一条 rule 可按 item 投递到多个 group**（I3，每个 item 只属于一个 group）。
 
 ---
 
@@ -369,7 +369,7 @@ for item_idx in resolved.selection:
 | set 内 item key 唯一 | Error | 解析 |
 | item 无 body | Error | 解析 |
 | rule 被多个 set 命中（等长 tie） | Error | loader |
-| set 被多个 group 绑定（set/set.item 混写，归一化） | Error | conflicts |
+| 同一个 item 被多个 group 选中 | Error | conflicts |
 | `oml` 指向不存在 set/item | Error | conflicts |
 | set 内 item 从未被任何 group 选中 | Warning | conflicts |
 | set 无 `rule` | Warning | `wproj check` |
@@ -439,7 +439,7 @@ for item_idx in resolved.selection:
 
 1. `.` 仅作 `set.item` 限定符，set 名与 item key 禁止 `.`。
 2. item 头使用 `[[key]]`。
-3. `sink_group.oml` 可命中 set 或 `set.item`；item 只在拥有该 rule 的 group 内投影。
+3. `sink_group.oml` 可命中 set 或 `set.item`；不同 item 可分属不同 group，同一个 item 只能属于一个 group。
 4. 输出身份使用限定名；旧文件隐式 item 的限定名 = set 名。
 5. 不引入全局开关，多输出由 `[[...]]` 显式触发。
 

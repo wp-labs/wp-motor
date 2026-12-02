@@ -23,15 +23,17 @@ impl ParserResAlloc for ResManager {
             .clone()
             .ok_or(RunReason::validation_error())?;
 
-        if let Some((idx, _)) = self.rule_sink_db.rule_sink_idx().get(rule_key) {
-            for item in &route_agent.items {
-                if *idx == SinkID::from(item.conf().name()) {
-                    info_ctrl!(
-                        "alloc parse res : rule {}  sink agent: {}",
-                        rule_key,
-                        item.conf().name()
-                    );
-                    res.push(item.clone())
+        if let Some(bindings) = self.rule_sink_db.rule_sink_idx().get(rule_key) {
+            for binding in bindings {
+                for item in &route_agent.items {
+                    if binding.sink == SinkID::from(item.conf().name()) {
+                        info_ctrl!(
+                            "alloc parse res : rule {}  sink agent: {}",
+                            rule_key,
+                            item.conf().name()
+                        );
+                        res.push(item.clone())
+                    }
                 }
             }
         }
@@ -88,11 +90,12 @@ impl ResManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::facade::test_helpers::SinkTerminal;
     use crate::resources::core::manager::find_split_sets;
     use crate::resources::{ModelName, SinkID};
     use oml::language::{DataModel, OmlSet};
     use std::sync::Arc;
-    use wp_conf::structure::{FlexGroup, SinkRouteConf};
+    use wp_conf::structure::{FlexGroup, SinkGroupConf, SinkRouteConf};
     use wp_specs::WildArray;
 
     async fn sample_set() -> OmlSet {
@@ -175,17 +178,59 @@ b : chars = read(b) ;
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn split_set_is_detected() {
+    async fn rule_bound_to_two_oml_groups_returns_both_agents() {
+        let mut res = sample_res().await;
+        // set 的两路 item 分属两个 group
+        res.sink_mdl_relation
+            .associate_model(&SinkID::from("g1"), ModelName::from("web_outputs.x"));
+        res.sink_mdl_relation
+            .associate_model(&SinkID::from("g2"), ModelName::from("web_outputs.y"));
+        res.rule_sink_db
+            .add_oml_owner(&SinkID::from("g1"), "/nginx/access", "web_outputs.x");
+        res.rule_sink_db
+            .add_oml_owner(&SinkID::from("g2"), "/nginx/access", "web_outputs.y");
+
+        let agent = |name: &str| {
+            SinkGroupAgent::new(
+                SinkGroupConf::Flexi(FlexGroup::test_new(name, "/r")),
+                SinkTerminal::null(),
+            )
+        };
+        res.route_agent = Some(SinkRouteAgent::from_items(vec![agent("g1"), agent("g2")]));
+
+        let agents = res
+            .alloc_parse_res(&crate::resources::RuleKey::from("/nginx/access"))
+            .expect("alloc parse res");
+        assert_eq!(agents.len(), 2);
+        let names: Vec<String> = agents.iter().map(|a| a.conf().name().clone()).collect();
+        assert!(names.contains(&"g1".to_string()));
+        assert!(names.contains(&"g2".to_string()));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn same_item_in_two_groups_is_detected() {
+        let mut res = sample_res().await;
+        res.sink_mdl_relation
+            .associate_model(&SinkID::from("a"), ModelName::from("web_outputs.x"));
+        res.sink_mdl_relation
+            .associate_model(&SinkID::from("b"), ModelName::from("web_outputs.x"));
+
+        let splits = find_split_sets(&res);
+        assert_eq!(splits.len(), 1);
+        assert_eq!(splits[0].set, "web_outputs");
+        assert_eq!(splits[0].item, "web_outputs.x");
+        assert_eq!(splits[0].sinks, vec!["a".to_string(), "b".to_string()]);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn different_items_may_go_to_different_groups() {
         let mut res = sample_res().await;
         res.sink_mdl_relation
             .associate_model(&SinkID::from("a"), ModelName::from("web_outputs.x"));
         res.sink_mdl_relation
             .associate_model(&SinkID::from("b"), ModelName::from("web_outputs.y"));
 
-        let splits = find_split_sets(&res);
-        assert_eq!(splits.len(), 1);
-        assert_eq!(splits[0].set, "web_outputs");
-        assert_eq!(splits[0].sinks, vec!["a".to_string(), "b".to_string()]);
+        assert!(find_split_sets(&res).is_empty());
     }
 }
 

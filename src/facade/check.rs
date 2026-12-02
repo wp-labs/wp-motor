@@ -323,41 +323,33 @@ fn binding_conflict_issue(
     conflict: BindingConflict,
 ) -> CheckIssue {
     let origins = origins_by_group(groups);
-    let rule_file = origins
-        .get(conflict.rule_group.as_str())
-        .and_then(|origin| relative_origin(base, origin));
-    let model_file = origins
-        .get(conflict.model_group.as_str())
-        .and_then(|origin| relative_origin(base, origin));
+    let refs: Vec<GroupRef> = conflict
+        .groups
+        .iter()
+        .map(|name| GroupRef {
+            name: name.clone(),
+            file: origins
+                .get(name.as_str())
+                .and_then(|origin| relative_origin(base, origin)),
+        })
+        .collect();
     CheckIssue {
         severity: CheckSeverity::Error,
         kind: CheckKind::OmlBindingConflict,
         message: format!(
-            "rule '{}' is routed to sink_group '{}', but model '{}' is bound to sink_group \
-             '{}'; '{}' has no matching OML model and would fall back to raw passthrough",
-            conflict.rule,
-            conflict.rule_group,
+            "oml model '{}' is matched by equal-length matchers '{}' in sink_groups [{}]; \
+             the winner would depend on load order",
             conflict.model,
-            conflict.model_group,
-            conflict.rule_group
+            conflict.matcher,
+            conflict.groups.join("', '")
         ),
         matcher: Some(conflict.matcher),
-        rule: Some(conflict.rule),
+        rule: None,
         model: Some(conflict.model),
         file: None,
-        groups: vec![
-            GroupRef {
-                name: conflict.rule_group,
-                file: rule_file,
-            },
-            GroupRef {
-                name: conflict.model_group,
-                file: model_file,
-            },
-        ],
+        groups: refs,
         hint: Some(
-            "the rule index and the model index diverge on a tie; remove one of the \
-             duplicate bindings"
+            "make one matcher strictly more specific, or bind each item to exactly one group"
                 .to_string(),
         ),
     }
@@ -379,7 +371,8 @@ fn split_set_issue(base: &Path, groups: &[LoadedSinkGroup], split: SplitSet) -> 
         severity: CheckSeverity::Error,
         kind: CheckKind::SplitOmlSet,
         message: format!(
-            "oml set '{}' is bound to {} sink_groups ('{}')",
+            "oml item '{}' (set '{}') is bound to {} sink_groups ('{}')",
+            split.item,
             split.set,
             refs.len(),
             refs.iter()
@@ -389,11 +382,11 @@ fn split_set_issue(base: &Path, groups: &[LoadedSinkGroup], split: SplitSet) -> 
         ),
         matcher: None,
         rule: None,
-        model: Some(split.set),
+        model: Some(split.item),
         file: None,
         groups: refs,
         hint: Some(
-            "a set is the subscription unit; bind it to exactly one group and use set.item for projection"
+            "different items of a set may go to different groups, but the same item must be delivered to exactly one group"
                 .to_string(),
         ),
     }
@@ -622,7 +615,7 @@ file = "{group}.jsonl"
     }
 
     #[tokio::test]
-    async fn split_set_across_groups_is_an_error() {
+    async fn set_and_item_matchers_can_split_a_set_across_groups() {
         let fixture = Fixture::new();
         write(
             &fixture.path(),
@@ -638,6 +631,7 @@ a : auto = take() ;
 b : auto = take() ;
 "#,
         );
+        // The set matcher owns `y`; the longer item matcher wins `x`.
         fixture.route("a.toml", "a", r#"["web_outputs"]"#).route(
             "b.toml",
             "b",
@@ -646,10 +640,44 @@ b : auto = take() ;
 
         let report = fixture.check().await;
         assert!(
-            kinds(&report).contains(&CheckKind::SplitOmlSet),
-            "expected split set issue: {:?}",
+            !report.has_errors(),
+            "splitting different items across groups is allowed: {:?}",
             report.issues
         );
+        assert!(!kinds(&report).contains(&CheckKind::SplitOmlSet));
+    }
+
+    #[tokio::test]
+    async fn disjoint_item_matchers_in_two_groups_are_clean() {
+        let fixture = Fixture::new();
+        write(
+            &fixture.path(),
+            "models/oml/web_outputs.oml",
+            r#"name : web_outputs
+rule : /nginx/*
+---
+
+[[x]]
+a : auto = take() ;
+
+[[y]]
+b : auto = take() ;
+"#,
+        );
+        fixture.route("a.toml", "a", r#"["web_outputs.x"]"#).route(
+            "b.toml",
+            "b",
+            r#"["web_outputs.y"]"#,
+        );
+
+        let report = fixture.check().await;
+        assert!(
+            !report.has_errors(),
+            "unexpected errors: {:?}",
+            report.issues
+        );
+        assert!(!kinds(&report).contains(&CheckKind::SplitOmlSet));
+        assert!(!kinds(&report).contains(&CheckKind::OmlBindingConflict));
     }
 
     #[tokio::test]

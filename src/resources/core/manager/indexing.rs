@@ -47,13 +47,13 @@ impl ResManager {
         }
     }
 
-    pub(crate) fn update_sink_rule_index(
-        &mut self,
-        wpl_index: &SpaceIndex,
-        conf: &mut SinkRouteConf,
-    ) {
+    /// Bind rules through explicit `rule` matchers.
+    ///
+    /// OML-driven bindings are rebuilt after every group's model index exists
+    /// (see [`ResManager::rebuild_oml_rule_bindings`]), because an item can only
+    /// be known to belong to a group after the longest-matcher pass.
+    pub(crate) fn update_sink_rule_index(&mut self, wpl_index: &SpaceIndex, conf: &SinkRouteConf) {
         let sink_name = SinkID::from(conf.sink_group.name());
-        let name_mdl_res = self.name_mdl_res().clone();
         let group_conf = &conf.sink_group;
 
         for wpl_matcher in group_conf.rule.as_ref() {
@@ -67,18 +67,31 @@ impl ResManager {
                 }
             }
         }
-        for mdl_matcher in group_conf.oml().as_ref() {
-            let matcher_str = mdl_matcher.to_string();
-            for rule_key in wpl_index.rule_key() {
-                for (name, mdl) in &name_mdl_res {
-                    let set_name = self.item_set.get(name).unwrap_or(name);
-                    let selected = mdl_matcher.matches(name.0.as_str())
-                        || mdl_matcher.matches(set_name.0.as_str());
-                    if selected && mdl.is_match(rule_key) {
-                        debug_ctrl!("{} match oml {}", rule_key, name.0.as_str());
-                        self.rule_sink_db
-                            .update(&sink_name, rule_key, matcher_str.as_str());
-                    }
+    }
+
+    /// Build `rule -> sink_group` bindings from the effective model ownership.
+    ///
+    /// `item_set` / `sink_mdl_relation` already resolved which group owns each
+    /// item, so this is the single source of truth. Different items of the same
+    /// set may belong to different groups, which is why a rule can end up bound
+    /// to more than one group here.
+    pub(crate) fn rebuild_oml_rule_bindings(&mut self, wpl_index: &SpaceIndex) {
+        let rule_keys: Vec<String> = wpl_index.rule_key().iter().cloned().collect();
+        let mut owners: Vec<(crate::resources::ModelName, SinkID, String)> = self
+            .mdl_sink_map
+            .iter()
+            .map(|(mdl, (sink, matcher))| (mdl.clone(), sink.clone(), matcher.clone()))
+            .collect();
+        // Stable order keeps `rule_sink_idx` (and its Display) reproducible.
+        owners.sort_by(|a, b| a.0.0.cmp(&b.0.0));
+        for (mdl_name, sink, matcher) in owners {
+            let Some(mdl) = self.name_mdl_res.get(&mdl_name) else {
+                continue;
+            };
+            for rule_key in &rule_keys {
+                if mdl.is_match(rule_key) {
+                    self.rule_sink_db
+                        .add_oml_owner(&sink, rule_key.as_str(), matcher.as_str());
                 }
             }
         }

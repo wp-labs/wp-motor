@@ -5,6 +5,25 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.45.1] - 2026-12-02
+
+### Fixed
+
+- **不同 item 分属不同 sink_group 时，只有一个组能收到数据**：当同一个 OML set 的多个 `[[item]]`
+  分别被不同 `sink_group` 订阅（如 `oml = ["set.a"]` 与 `oml = ["set.b"]`）时，
+  以前只有其中一个组能拿到解析结果，另一个组始终为空。现在每条 rule 的结果会投递给
+  所有订阅了它某个 item 的组，每个 `sink_group` 只运行自己订阅的那几路输出，
+  同一个 item 不会被投递两次。
+- **`parallel > 1` 时同一 group 的副本不再被重复投递**：一个 rule 绑定多个组时，
+  同一组内的多个副本仍按批次轮转，不会把一份数据发给所有副本。
+- **等长 `oml` matcher 冲突现在会被报告**：两个组用等长的不同 matcher 命中同一个 item 时，
+  结果取决于加载顺序；`wpadm check` 会把它报成 `OmlBindingConflict`，不再静默择一。
+
+### Changed
+
+- 冲突检查从「set 只能属于一个 group」放宽为「同一个 item 只能属于一个 group」；
+  不同 item 分属不同 group 是合法配置。`find_split_sets` 只在同一个 item 真正落到两个组时报警。
+
 ## [1.45.0] - 2026-12-02
 
 ### Added

@@ -15,7 +15,7 @@ use wp_specs::WildArray;
 
 use super::loading::LoadedSinkGroup;
 use super::res_manager::ResManager;
-use crate::resources::{ModelName, SinkID};
+use crate::resources::ModelName;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum MatcherKind {
@@ -54,15 +54,15 @@ pub(crate) struct DuplicateGroupName {
     pub origins: Vec<Option<PathBuf>>,
 }
 
-/// A rule whose receiving group has no OML model covering it because another
-/// group took the model over on a tie.
+/// One OML item matched by equal-length `oml` matchers in several groups.
+///
+/// Longer matchers win deterministically; equal-length ties depend on load
+/// order, so they are reported instead of silently picking a winner.
 #[derive(Debug, Clone)]
 pub(crate) struct BindingConflict {
-    pub rule: String,
     pub model: String,
     pub matcher: String,
-    pub rule_group: String,
-    pub model_group: String,
+    pub groups: Vec<String>,
 }
 
 /// A matcher that can never fire (inert binding).
@@ -123,107 +123,107 @@ pub(crate) fn find_duplicate_group_names(groups: &[LoadedSinkGroup]) -> Vec<Dupl
         .collect()
 }
 
-/// Find rules that are routed to a group whose effective OML models do not
-/// cover them, because another group took the model over on a tie.
+/// Find OML items selected by equal-length matchers in more than one group.
 ///
-/// `sink_mdl_relation` is what `alloc_sink_res` reads, i.e. the models a group
-/// actually receives. (`mdl_sink_map` is not updated when a longer matcher
-/// takes a model over, so it cannot be used here.)
+/// A strictly longer matcher wins deterministically; equal-length ties would
+/// otherwise depend on load order, so they are reported instead of silently
+/// picking a winner.
 pub(crate) fn find_binding_conflicts(
     res: &ResManager,
     groups: &[LoadedSinkGroup],
 ) -> Vec<BindingConflict> {
-    let by_name: BTreeMap<&str, &LoadedSinkGroup> =
-        groups.iter().map(|g| (g.name.as_str(), g)).collect();
-    let model_owners: Vec<(ModelName, SinkID)> = res
-        .sink_mdl_relation
-        .iter()
-        .flat_map(|(sink, models)| models.iter().map(move |m| (m.clone(), sink.clone())))
-        .collect();
-
     let mut issues = Vec::new();
-    let mut reported: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut reported: BTreeSet<String> = BTreeSet::new();
 
-    for (rule_key, (rule_owner, rule_matcher)) in res.rule_sink_db.rule_sink_idx() {
-        // Only rules that were bound through the group's `oml` matchers expect
-        // the OML stage; rules bound by an explicit `rule` matcher may be
-        // intentional passthrough.
-        let Some(rule_group) = by_name.get(rule_owner.0.as_str()) else {
-            continue;
-        };
-        let bound_by_oml = rule_group
-            .oml_matchers
-            .as_ref()
-            .iter()
-            .any(|m| m.to_string() == *rule_matcher);
-        if !bound_by_oml {
+    for item in res.name_mdl_res.keys() {
+        let set = res.item_set.get(item).unwrap_or(item);
+        // Collect every group whose `oml` matcher selects this item (or its set).
+        let mut hits: Vec<(&str, String, usize)> = Vec::new();
+        for group in groups {
+            for matcher in group.oml_matchers.as_ref() {
+                if matcher.matches(item.0.as_str()) || matcher.matches(set.0.as_str()) {
+                    let text = matcher.to_string();
+                    let len = text.len();
+                    hits.push((group.name.as_str(), text, len));
+                }
+            }
+        }
+        if hits.len() < 2 {
             continue;
         }
 
-        let covers = |model: &ModelName| {
-            res.name_mdl_res
-                .get(model)
-                .is_some_and(|mdl| mdl.is_match(rule_key.0.as_str()))
+        // A strictly longer matcher wins deterministically (e.g. `*` vs `nginx`).
+        let Some(max_len) = hits.iter().map(|hit| hit.2).max() else {
+            continue;
         };
-        // The receiving group already has a model covering this rule: fine.
-        if model_owners
-            .iter()
-            .any(|(model, sink)| sink == rule_owner && covers(model))
-        {
+        let winners: Vec<&(&str, String, usize)> =
+            hits.iter().filter(|hit| hit.2 == max_len).collect();
+        if winners.len() < 2 {
             continue;
         }
-
-        // Otherwise the model was taken by another group (tie divergence).
-        let Some((model, mdl_owner)) = model_owners
-            .iter()
-            .find(|(model, sink)| sink != rule_owner && covers(model))
-        else {
+        // The same matcher string in two groups is reported as a duplicate matcher.
+        let distinct: BTreeSet<&str> = winners.iter().map(|hit| hit.1.as_str()).collect();
+        if distinct.len() < 2 {
             continue;
-        };
-        if !reported.insert((rule_key.0.clone(), model.0.clone())) {
+        }
+        // Two matchers of one group cannot conflict with each other.
+        let distinct_groups: BTreeSet<&str> = winners.iter().map(|hit| hit.0).collect();
+        if distinct_groups.len() < 2 {
+            continue;
+        }
+        if !reported.insert(item.0.clone()) {
             continue;
         }
         issues.push(BindingConflict {
-            rule: rule_key.0.clone(),
-            model: model.0.clone(),
-            matcher: rule_matcher.clone(),
-            rule_group: rule_owner.0.clone(),
-            model_group: mdl_owner.0.clone(),
+            model: item.0.clone(),
+            matcher: winners
+                .iter()
+                .map(|hit| hit.1.clone())
+                .collect::<Vec<_>>()
+                .join(" | "),
+            groups: winners.iter().map(|hit| hit.0.to_string()).collect(),
         });
     }
     issues
 }
 
-/// A set whose items ended up owned by more than one sink_group.
+/// An item that ended up owned by more than one sink_group.
 #[derive(Debug, Clone)]
 pub(crate) struct SplitSet {
     pub set: String,
+    pub item: String,
     pub sinks: Vec<String>,
 }
 
-/// Find sets whose items are bound to different groups after the longest-match pass.
+/// Find items owned by more than one sink_group after the longest-match pass.
 ///
-/// This catches `oml = ["set"]` on one group plus `oml = ["set.item"]` on another:
-/// the rule and model indexes disagree on the set owner and some items would
-/// silently never run.
+/// Splitting *different* items of one set across groups is supported
+/// (`oml = ["set.a"]` in one group, `oml = ["set.b"]` in another). What must not
+/// happen is the same item being delivered to two groups.
 pub(crate) fn find_split_sets(res: &ResManager) -> Vec<SplitSet> {
     let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     for (sink, items) in res.sink_mdl_relation.iter() {
         for item in items {
-            let set = res
-                .item_set
-                .get(item)
-                .map(|set| set.0.clone())
-                .unwrap_or_else(|| item.0.clone());
-            owners.entry(set).or_default().insert(sink.0.clone());
+            owners
+                .entry(item.0.clone())
+                .or_default()
+                .insert(sink.0.clone());
         }
     }
     owners
         .into_iter()
         .filter(|(_, sinks)| sinks.len() > 1)
-        .map(|(set, sinks)| SplitSet {
-            set,
-            sinks: sinks.into_iter().collect(),
+        .map(|(item, sinks)| {
+            let set = res
+                .item_set
+                .get(&ModelName::from(item.as_str()))
+                .map(|set| set.0.clone())
+                .unwrap_or_else(|| item.clone());
+            SplitSet {
+                set,
+                item,
+                sinks: sinks.into_iter().collect(),
+            }
         })
         .collect()
 }

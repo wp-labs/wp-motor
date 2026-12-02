@@ -105,7 +105,12 @@ impl WplPipeline {
     }
 
     fn next_output_index(&self) -> usize {
-        self.send_rr.fetch_add(1, AtomicOrdering::Relaxed) % self.output().len()
+        self.next_dispatch_seq() % self.output().len()
+    }
+
+    /// Monotonic counter used to rotate replicas of the same sink group.
+    pub(crate) fn next_dispatch_seq(&self) -> usize {
+        self.send_rr.fetch_add(1, AtomicOrdering::Relaxed)
     }
 
     pub fn get_rolled_end(&self) -> &SinkTerminal {
