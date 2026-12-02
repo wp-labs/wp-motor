@@ -5,6 +5,24 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.45.0] - 2026-12-02
+
+### Added
+
+- **一个 OML 订阅同时产出多路结果**：同一个 `.oml` 文件现在可以在一个 `name`（订阅）下用 `[[key]]`
+  声明多个输出模型，一条 WPL rule 解析出的数据可同时转换成多份结果，不必为了多一种输出而重复订阅该 rule。
+  文件头部的 `static { ... }` 是该订阅下所有输出共享的静态字段，写一次即可复用。
+- **`sink_group.oml` 可按集合或单个输出匹配**：既可以写集合名（如 `web_outputs`，集合下所有输出都进组），
+  也可以写 `web_outputs.x` 精确命中某一个输出；这个限定名同时出现在输出的模型元信息里，
+  便于下游按模型分流与统计。
+
+### Changed
+
+- **既有模型零改动**：不含 `[[...]]` 的 `.oml` 文件行为完全不变（视为单个隐式输出，限定名等于 `name`），
+  旧项目不需要调整配置。模型名与 `[[key]]` 中不允许出现 `.`，`.` 仅保留给 `集合名.输出名` 这种限定写法。
+- `wproj check` 会按整份文件校验集合结构，并对「同一 rule 被多个集合订阅」「集合名冲突」等情形直接报错，
+  不再静默择一生效。
+
 ## [1.44.0] - 2026-11-29
 
 ### Added

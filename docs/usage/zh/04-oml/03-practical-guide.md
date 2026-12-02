@@ -8,7 +8,7 @@
 
 | 任务类型 | 跳转 |
 |---------|------|
-| [WPL 与 OML 关联](#wpl-与-oml-关联) | 理解关联机制、一对一/一对多关联 |
+| [WPL 与 OML 关联](#wpl-与-oml-关联) | 理解关联机制、set/item 多输出 |
 | [数据提取](#数据提取) | 字段提取的各种方式 |
 | [数据转换](#数据转换) | 类型转换、时间、URL、Base64 等 |
 | [数值计算](#数值计算) | 比例、差值、取整、分桶 |
@@ -83,7 +83,22 @@ uri = read(request_uri) ;
 status : digit = read(status) ;
 ```
 
-**说明**：同一条数据可以被多个 OML 配置处理（如果在不同的 Sink Group 中）。
+**说明**：一条 WPL rule 只能被一个 Sink Group 订阅。若同一条数据需要产出多份结果，请在同一个 OML 文件内声明多个 `[[item]]`：
+
+```oml
+name : nginx_outputs
+rule : /nginx/access_log
+---
+
+[[basic]]
+uri = read(request_uri) ;
+
+[[detail]]
+uri = read(request_uri) ;
+status : digit = read(status) ;
+```
+
+输出限定名为 `nginx_outputs.basic` / `nginx_outputs.detail`。两个 item 各自读取同一份输入，互不影响。
 
 ---
 

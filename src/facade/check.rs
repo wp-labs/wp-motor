@@ -18,8 +18,8 @@ use crate::facade::config::WarpConf;
 use crate::resources::ResManager;
 use crate::resources::core::manager::{
     BindingConflict, DuplicateGroupName, DuplicateMatcher, LoadedSinkGroup, LoadedSinkRoutes,
-    MatcherKind, UnmatchedBinding, find_binding_conflicts, find_duplicate_group_names,
-    find_duplicate_matchers, find_unmatched_bindings,
+    MatcherKind, SplitSet, UnmatchedBinding, find_binding_conflicts, find_duplicate_group_names,
+    find_duplicate_matchers, find_split_sets, find_unmatched_bindings,
 };
 use crate::sinks::SinkGroupAgent;
 use wp_error::run_error::{IntoRunError, RunError, RunResult};
@@ -56,6 +56,8 @@ pub enum CheckKind {
     /// A rule is routed to one group while its OML model is bound to another,
     /// so that group's `SinkResUnit` has no matching model (silent passthrough).
     OmlBindingConflict,
+    /// A set's items are bound to more than one sink_group.
+    SplitOmlSet,
     /// An `oml` matcher matches no loaded model (the binding is inert).
     UnmatchedOmlMatcher,
     /// A `rule` matcher matches no loaded rule (the binding is inert).
@@ -228,6 +230,9 @@ pub async fn run_check(work_root: &Path, dict: &EnvDict) -> RunResult<CheckRepor
     for conflict in find_binding_conflicts(&res, &groups) {
         issues.push(binding_conflict_issue(&base, &groups, conflict));
     }
+    for split in find_split_sets(&res) {
+        issues.push(split_set_issue(&base, &groups, split));
+    }
     for unmatched in find_unmatched_bindings(&res, &groups) {
         issues.push(unmatched_binding_issue(&base, &groups, unmatched));
     }
@@ -353,6 +358,42 @@ fn binding_conflict_issue(
         hint: Some(
             "the rule index and the model index diverge on a tie; remove one of the \
              duplicate bindings"
+                .to_string(),
+        ),
+    }
+}
+
+fn split_set_issue(base: &Path, groups: &[LoadedSinkGroup], split: SplitSet) -> CheckIssue {
+    let origins = origins_by_group(groups);
+    let refs: Vec<GroupRef> = split
+        .sinks
+        .iter()
+        .map(|name| GroupRef {
+            name: name.clone(),
+            file: origins
+                .get(name.as_str())
+                .and_then(|origin| relative_origin(base, origin)),
+        })
+        .collect();
+    CheckIssue {
+        severity: CheckSeverity::Error,
+        kind: CheckKind::SplitOmlSet,
+        message: format!(
+            "oml set '{}' is bound to {} sink_groups ('{}')",
+            split.set,
+            refs.len(),
+            refs.iter()
+                .map(|g| g.name.as_str())
+                .collect::<Vec<_>>()
+                .join("', '")
+        ),
+        matcher: None,
+        rule: None,
+        model: Some(split.set),
+        file: None,
+        groups: refs,
+        hint: Some(
+            "a set is the subscription unit; bind it to exactly one group and use set.item for projection"
                 .to_string(),
         ),
     }
@@ -578,6 +619,88 @@ file = "{group}.jsonl"
             !kinds(&report).contains(&CheckKind::OmlBindingConflict),
             "star+concrete must not be reported as a conflict"
         );
+    }
+
+    #[tokio::test]
+    async fn split_set_across_groups_is_an_error() {
+        let fixture = Fixture::new();
+        write(
+            &fixture.path(),
+            "models/oml/web_outputs.oml",
+            r#"name : web_outputs
+rule : /nginx/*
+---
+
+[[x]]
+a : auto = take() ;
+
+[[y]]
+b : auto = take() ;
+"#,
+        );
+        fixture.route("a.toml", "a", r#"["web_outputs"]"#).route(
+            "b.toml",
+            "b",
+            r#"["web_outputs.x"]"#,
+        );
+
+        let report = fixture.check().await;
+        assert!(
+            kinds(&report).contains(&CheckKind::SplitOmlSet),
+            "expected split set issue: {:?}",
+            report.issues
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_item_set_is_clean() {
+        let fixture = Fixture::new();
+        write(
+            &fixture.path(),
+            "models/oml/web_outputs.oml",
+            r#"name : web_outputs
+rule : /nginx/*
+---
+
+[[x]]
+a : auto = take() ;
+
+[[y]]
+b : auto = take() ;
+"#,
+        );
+        fixture.route("a.toml", "a", r#"["web_outputs"]"#);
+
+        let report = fixture.check().await;
+        assert!(!report.has_errors(), "unexpected: {:?}", report.issues);
+        assert!(
+            !kinds(&report).contains(&CheckKind::UnmatchedOmlMatcher),
+            "set-level matcher must not be reported as unmatched: {:?}",
+            report.issues
+        );
+    }
+
+    #[tokio::test]
+    async fn item_matcher_is_clean() {
+        let fixture = Fixture::new();
+        write(
+            &fixture.path(),
+            "models/oml/web_outputs.oml",
+            r#"name : web_outputs
+rule : /nginx/*
+---
+
+[[x]]
+a : auto = take() ;
+
+[[y]]
+b : auto = take() ;
+"#,
+        );
+        fixture.route("a.toml", "a", r#"["web_outputs.x"]"#);
+
+        let report = fixture.check().await;
+        assert!(!report.has_errors(), "unexpected: {:?}", report.issues);
     }
 
     #[tokio::test]

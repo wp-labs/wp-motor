@@ -194,6 +194,40 @@ pub(crate) fn find_binding_conflicts(
     issues
 }
 
+/// A set whose items ended up owned by more than one sink_group.
+#[derive(Debug, Clone)]
+pub(crate) struct SplitSet {
+    pub set: String,
+    pub sinks: Vec<String>,
+}
+
+/// Find sets whose items are bound to different groups after the longest-match pass.
+///
+/// This catches `oml = ["set"]` on one group plus `oml = ["set.item"]` on another:
+/// the rule and model indexes disagree on the set owner and some items would
+/// silently never run.
+pub(crate) fn find_split_sets(res: &ResManager) -> Vec<SplitSet> {
+    let mut owners: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    for (sink, items) in res.sink_mdl_relation.iter() {
+        for item in items {
+            let set = res
+                .item_set
+                .get(item)
+                .map(|set| set.0.clone())
+                .unwrap_or_else(|| item.0.clone());
+            owners.entry(set).or_default().insert(sink.0.clone());
+        }
+    }
+    owners
+        .into_iter()
+        .filter(|(_, sinks)| sinks.len() > 1)
+        .map(|(set, sinks)| SplitSet {
+            set,
+            sinks: sinks.into_iter().collect(),
+        })
+        .collect()
+}
+
 /// Find `oml`/`rule` matchers that match no loaded model/rule.
 pub(crate) fn find_unmatched_bindings(
     res: &ResManager,
@@ -204,11 +238,13 @@ pub(crate) fn find_unmatched_bindings(
         .as_ref()
         .map(|idx| idx.rule_key().iter().collect())
         .unwrap_or_default();
-    let model_names: Vec<&str> = res
+    // `oml` matcher 既可命中 set 名，也可命中限定 item 名。
+    let mut model_names: BTreeSet<&str> = res
         .name_mdl_res
         .keys()
         .map(|name| name.0.as_str())
         .collect();
+    model_names.extend(res.set_res.keys().map(|name| name.0.as_str()));
 
     let mut out = Vec::new();
     let mut seen: BTreeSet<(String, MatcherKind, String)> = BTreeSet::new();

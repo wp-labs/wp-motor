@@ -13,6 +13,7 @@
 | [什么是 OML](#什么是-oml) | OML 简介 |
 | [最小示例](#最小示例) | 5 行代码上手 |
 | [基本语法](#基本语法) | 配置结构、WPL 关联、语法规则 |
+| [多输出](#3-多输出一个订阅多个转换) | 一个订阅产出多个 `[[item]]` |
 | [三个最常用操作](#三个最常用操作) | 读取字段、类型转换、数据聚合 |
 | [常见数值计算](#常见数值计算) | `calc(...)` 算术表达式 |
 | [常用数据类型](#常用数据类型) | 8 种数据类型速查 |
@@ -58,7 +59,7 @@ rule : <WPL 规则匹配模式>
 
 ### 2. WPL 与 OML 的关联
 
-**关键概念**：一个 WPL 规则可以对应一个或多个 OML 配置。
+**关键概念**：一个 WPL 规则对应一个 OML set；set 内可以声明一个或多个 `[[item]]`，每个 item 产出一份输出。
 
 ```
 WPL 解析 → 数据携带 rule 标识 → 匹配 OML 的 rule 字段 → 执行转换
@@ -80,7 +81,28 @@ rule : /nginx/access_log    # 匹配 WPL 的 package/rule 值
 - `rule : */access_log` - 匹配所有以 /access_log 结尾的规则
 - `rule : *` - 匹配所有规则
 
-### 3. 必须记住的规则
+### 3. 多输出（一个订阅，多个转换）
+
+一个 OML 文件可以声明多个 `[[item]]`，同一条 WPL rule 的数据会同时产出多份输出：
+
+```oml
+name : web_outputs
+rule : /nginx/access_log
+---
+
+[[basic]]
+uri = read(request_uri) ;
+
+[[detail]]
+uri = read(request_uri) ;
+status : digit = read(status) ;
+```
+
+- `name` 是 set 名，`[[basic]]` / `[[detail]]` 是 item 名；
+- 输出使用限定名 `web_outputs.basic` / `web_outputs.detail`；
+- 没有 `[[...]]` 的旧文件仍然是一个隐式 item，行为不变。
+
+### 4. 必须记住的规则
 
 - 每个配置条目必须以分号 `;` 结束
 - 使用 `---` 分隔配置的不同部分

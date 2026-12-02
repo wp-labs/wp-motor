@@ -1,7 +1,9 @@
 use derive_getters::Getters;
+use oml::language::OmlSet;
 use orion_variate::EnvDict;
 use std::collections::HashMap;
 use std::fmt::{Display, Formatter};
+use std::sync::Arc;
 
 use crate::core::parser::{SpaceIndex, WplPipeline, WplRepository};
 use crate::orchestrator::config::build_sinks::SinkRouteTable;
@@ -46,6 +48,10 @@ impl RuleMdlMapping {
 #[derive(Getters, Default)]
 pub struct ResManager {
     pub name_mdl_res: HashMap<ModelName, oml::language::DataModel>,
+    /// set 名 -> OmlSet。运行期按 set 选择后做 item 投影。
+    pub(crate) set_res: HashMap<ModelName, Arc<OmlSet>>,
+    /// item 限定名 -> set 名。
+    pub(crate) item_set: HashMap<ModelName, ModelName>,
     pub(crate) mdl_sink_map: HashMap<ModelName, (SinkID, String)>,
     pub(crate) rule_mdl_relation: RuleMdlMapping,
     pub(crate) rule_sink_db: SinkRuleRegistry,
@@ -102,6 +108,11 @@ impl Display for ResManager {
         writeln!(f, "--- name_mdl_res------")?;
         for k in self.name_mdl_res.keys() {
             writeln!(f, "{} ", k)?;
+        }
+        writeln!(f)?;
+        writeln!(f, "--- set_res( set_name, item_count ) ---")?;
+        for (k, set) in &self.set_res {
+            writeln!(f, "{} : {}", k, set.items().len())?;
         }
         writeln!(f)?;
         writeln!(f, "--- rule_mdl_res(rule_name, model_name) --- ")?;

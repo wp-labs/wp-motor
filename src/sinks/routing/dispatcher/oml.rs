@@ -6,10 +6,10 @@ use crate::core::parser::global_tags::apply_global_tags;
 use crate::sinks::InfraSinkAgent;
 use crate::sinks::prelude::*;
 // PkgID, info/debug macros
+use crate::resources::ResolvedSet;
 use crate::sinks::ProcMeta;
 use crate::sinks::SinkRecUnit;
 use oml::core::AsyncDataTransformer;
-use oml::language::{DataModel, ObjModel};
 // std::collections used to be required for HashMap-based fanout; kept minimal now
 use wp_connector_api::SinkResult;
 use wp_data_model::conditions::evaluate_expression;
@@ -49,18 +49,22 @@ impl SinkDispatcher {
     fn has_conditions(&self) -> bool {
         self.sinks.iter().any(|sink| sink.get_cond().is_some())
     }
-    // OML model selection by rule
-    fn get_match_oml(&self, rule: &ProcMeta) -> Option<&ObjModel> {
-        for mdl in self.res.aggregate_mdl() {
-            if let (DataModel::Object(om), ProcMeta::WplName(r)) = (mdl, rule) {
-                for w_rule in om.rules().as_ref() {
-                    if w_rule.matches(r.as_str()) {
-                        return Some(om);
-                    }
-                }
+    // OML set selection by rule. 一条 rule 仍只选一个 set（最长匹配优先）。
+    fn get_match_set(&self, rule: &ProcMeta) -> Option<&ResolvedSet> {
+        let ProcMeta::WplName(r) = rule else {
+            return None;
+        };
+        let mut best: Option<&ResolvedSet> = None;
+        let mut best_len: Option<usize> = None;
+        for resolved in self.res.sets() {
+            if let Some(len) = resolved.set().best_match_len(r)
+                && best_len.is_none_or(|current| len > current)
+            {
+                best = Some(resolved);
+                best_len = Some(len);
             }
         }
-        None
+        best
     }
 
     async fn run_oml_pipeline_vec_async(
@@ -69,18 +73,12 @@ impl SinkDispatcher {
         input: Vec<SinkRecUnit>,
         cache: &mut FieldQueryCache,
     ) -> SinkResult<(Vec<TransformedRecUnit>, Vec<SinkRecUnit>)> {
-        let Some(om_ins) = self.get_match_oml(wpl_meta) else {
-            let passthrough = input
-                .into_iter()
-                .map(|unit| {
-                    let (event_id, meta, record_arc) = unit.into_parts();
-                    let record =
-                        Arc::try_unwrap(record_arc).unwrap_or_else(|arc| arc.as_ref().clone());
-                    TransformedRecUnit::new(event_id, meta, record)
-                })
-                .collect();
-            return Ok((passthrough, Vec::new()));
+        let Some(resolved) = self.get_match_set(wpl_meta) else {
+            return Ok((Self::passthrough_units(input), Vec::new()));
         };
+        if resolved.items().is_empty() {
+            return Ok((Self::passthrough_units(input), Vec::new()));
+        }
 
         let mut contexts = Vec::with_capacity(input.len());
         let mut records = Vec::with_capacity(input.len());
@@ -92,41 +90,60 @@ impl SinkDispatcher {
             records.push(record);
         }
 
-        let outputs = om_ins.transform_batch_ref_async(&records, cache).await;
-        let mut successes = Vec::with_capacity(outputs.len());
+        // item-major：按声明顺序依次执行，每个 item 产出全部输入对应的输出。
+        let mut successes = Vec::new();
         let mut failures = Vec::new();
-        for ((event_id, meta, original_len), output) in contexts.into_iter().zip(outputs) {
-            if output.items.is_empty() {
-                let mut failed = output.clone();
-                Self::annotate_err(
-                    &mut failed,
-                    "oml_transform_empty",
-                    wpl_meta,
-                    self.conf.name(),
-                    om_ins.name(),
-                    original_len,
-                    output.items.len(),
-                );
-                // 错误通道也是输出：失败记录同样要带实例级全局 tag。
-                if let Some(global_tags) = self.global_tags.as_ref() {
-                    apply_global_tags(&mut failed, global_tags);
+        for &item_idx in resolved.items() {
+            let Some(item) = resolved.set().items().get(item_idx) else {
+                continue;
+            };
+            let item_model = item.model();
+            let item_name = item_model.name().to_string();
+            let outputs = item_model.transform_batch_ref_async(&records, cache).await;
+            for ((event_id, meta, original_len), output) in contexts.iter().zip(outputs) {
+                if output.items.is_empty() {
+                    let mut failed = output.clone();
+                    Self::annotate_err(
+                        &mut failed,
+                        "oml_transform_empty",
+                        wpl_meta,
+                        self.conf.name(),
+                        &item_name,
+                        *original_len,
+                        output.items.len(),
+                    );
+                    // 错误通道也是输出：失败记录同样要带实例级全局 tag。
+                    if let Some(global_tags) = self.global_tags.as_ref() {
+                        apply_global_tags(&mut failed, global_tags);
+                    }
+                    warn_data!("oml proc fail!{},{}", event_id, failed.to_string());
+                    failures.push(SinkRecUnit::with_record(
+                        *event_id,
+                        meta.clone(),
+                        Arc::new(failed),
+                    ));
+                } else {
+                    info_edata!(*event_id, "oml proc suc! {}", meta);
+                    successes.push(TransformedRecUnit::new(
+                        *event_id,
+                        ProcMeta::OmlName(item_name.clone()),
+                        output,
+                    ));
                 }
-                warn_data!("oml proc fail!{},{}", event_id, failed.to_string());
-                failures.push(SinkRecUnit::with_record(
-                    event_id,
-                    meta.clone(),
-                    Arc::new(failed),
-                ));
-            } else {
-                info_edata!(event_id, "oml proc suc! {}", meta);
-                successes.push(TransformedRecUnit::new(
-                    event_id,
-                    ProcMeta::OmlName(om_ins.name().to_string()),
-                    output,
-                ));
             }
         }
         Ok((successes, failures))
+    }
+
+    fn passthrough_units(input: Vec<SinkRecUnit>) -> Vec<TransformedRecUnit> {
+        input
+            .into_iter()
+            .map(|unit| {
+                let (event_id, meta, record_arc) = unit.into_parts();
+                let record = Arc::try_unwrap(record_arc).unwrap_or_else(|arc| arc.as_ref().clone());
+                TransformedRecUnit::new(event_id, meta, record)
+            })
+            .collect()
     }
 
     // 为错误记录添加标准诊断字段
@@ -147,6 +164,7 @@ impl SinkDispatcher {
         rec.append(DataField::from_chars("__sink_group", group));
         if !mdl_name.is_empty() {
             rec.append(DataField::from_chars("__oml_model", mdl_name));
+            rec.append(DataField::from_chars("__oml_item", mdl_name));
         }
         rec.append(DataField::from_int("__src_field_count", src_cnt as i64));
         rec.append(DataField::from_int("__out_field_count", out_cnt as i64));
@@ -178,7 +196,9 @@ impl SinkDispatcher {
         if batch.is_empty() {
             return Ok(vec![Vec::new(); self.sinks.len()]);
         }
-        let has_oml = self.get_match_oml(rule).is_some();
+        let has_oml = self
+            .get_match_set(rule)
+            .is_some_and(|resolved| !resolved.items().is_empty());
         if !has_oml && !self.has_conditions() {
             return Ok(self.emit_without_transform_batch(batch));
         }

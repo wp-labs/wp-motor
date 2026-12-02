@@ -22,8 +22,8 @@ pub use res_manager::{ResManager, RuleMdlMapping};
 // stay crate-visible: the facade maps them to its report and never reaches into
 // `ResManager` internals.
 pub(crate) use conflicts::{
-    BindingConflict, DuplicateGroupName, DuplicateMatcher, MatcherKind, UnmatchedBinding,
-    find_binding_conflicts, find_duplicate_group_names, find_duplicate_matchers,
+    BindingConflict, DuplicateGroupName, DuplicateMatcher, MatcherKind, SplitSet, UnmatchedBinding,
+    find_binding_conflicts, find_duplicate_group_names, find_duplicate_matchers, find_split_sets,
     find_unmatched_bindings,
 };
 pub(crate) use loading::{LoadedSinkGroup, LoadedSinkRoutes};

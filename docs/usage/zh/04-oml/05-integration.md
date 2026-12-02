@@ -628,13 +628,13 @@ rule : /nginx/access*  # ✅ 匹配
 ### 问题 2：数据被重复处理
 
 **可能原因**：
-- 多个 Sink Group 匹配同一数据
-- 多个 OML 模型匹配同一 Rule
+- 多个 Sink Group 的 `rule` / `oml` 配置重叠（一条 rule 只应被一个 group 订阅）
+- 同一 set 内声明了多个 `[[item]]`：这是**预期的多输出**，不是重复处理
 
 **排查步骤**：
-1. 检查所有 Sink Group 的 `rule` 配置
-2. 确认是否需要并行处理
-3. 调整 Rule 模式避免重复
+1. 检查 Sink Group 的 `rule` / `oml` 是否跨组重叠
+2. 确认是否使用了多个 `[[item]]`；如果是，按 `wp_oml_name` 区分输出
+3. 若不需要多输出，删除多余的 `[[item]]`
 
 ---
 

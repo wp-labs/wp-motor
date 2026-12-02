@@ -50,6 +50,7 @@ event_time : time = Now::time() ;
 - 内置函数：`Now::time()`、`Now::date()`、`Now::hour()`
 - SQL：`select ... from ... where ... ;`
 - `static { ... }`：仅用于纯常量对象和常量计算
+- `[[item]]`：一个 set 内声明多个输出；输出名为 `set.item`
 
 ## 当前实现不应当这样写
 

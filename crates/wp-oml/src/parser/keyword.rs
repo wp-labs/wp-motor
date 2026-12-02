@@ -1,8 +1,8 @@
 use crate::language::{OML_CRATE_IN, OmlKwGet};
 use winnow::ascii::Caseless;
-use winnow::ascii::multispace0;
+use winnow::ascii::{multispace0, till_line_ending};
 use winnow::error::{StrContext, StrContextValue};
-use winnow::token::literal;
+use winnow::token::{literal, take_while};
 use wp_primitives::Parser;
 use wp_primitives::WResult;
 use wp_primitives::symbol::ctx_desc;
@@ -20,12 +20,14 @@ pub fn kw_gw_match(data: &mut &str) -> WResult<()> {
 
 pub fn kw_head_sep_line(data: &mut &str) -> WResult<()> {
     let _ = multispace0.parse_next(data)?;
-    literal("---")
+    // 整行分隔符：至少 3 个 '-'，并消费到行尾，兼容 `----` 与行内注释。
+    take_while(3.., '-')
         .context(StrContext::Label("oml sepline"))
         .context(StrContext::Expected(StrContextValue::Description(
             "need '---' separation line",
         )))
         .parse_next(data)?;
+    let _ = till_line_ending.parse_next(data)?;
     Ok(())
 }
 

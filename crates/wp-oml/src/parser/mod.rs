@@ -23,4 +23,6 @@ mod syntax;
 mod tdc_prm;
 mod utils;
 
-pub use oml_conf::{oml_parse, oml_parse_raw};
+pub use oml_conf::{
+    oml_conf_set, oml_item_head, oml_parse, oml_parse_raw, oml_parse_set, oml_parse_set_raw,
+};

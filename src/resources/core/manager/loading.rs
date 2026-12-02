@@ -1,13 +1,13 @@
 use crate::compat::LegacyOwe;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use wp_specs::WildArray;
 
 use crate::orchestrator::config::build_sinks::SinkRouteTable;
 use crate::resources::ModelName;
 use crate::resources::utils::{load_engine_code, load_oml_code};
 use crate::sinks::SinkGroupAgent;
-use oml::core::ConfADMExt;
-use oml::language::{DataModel, ObjModel};
+use oml::language::{DataModel, OmlSet};
 use orion_conf::ErrorWith;
 use orion_error::{OperationContext, conversion::SourceErr, conversion::ToStructError};
 use orion_variate::EnvDict;
@@ -17,7 +17,9 @@ use wp_error::run_error::{IntoRunError, RunResult};
 
 use crate::core::parser::{SpaceIndex, WplRepository};
 
-use super::conflicts::{MatcherKind, find_duplicate_group_names, find_duplicate_matchers};
+use super::conflicts::{
+    MatcherKind, find_duplicate_group_names, find_duplicate_matchers, find_split_sets,
+};
 use super::res_manager::ResManager;
 
 /// 一个已加载的 business 路由组：名称、来源文件与匹配器。
@@ -71,32 +73,41 @@ impl ResManager {
             .ok_or(RunReason::validation_error())?;
         for (path, _code) in oml_spc.items {
             if std::path::Path::new(path.as_str()).exists() && path.ends_with(".oml") {
-                let mdl = ObjModel::load(path.as_str())
+                let set = OmlSet::load(path.as_str())
                     .await
                     // 保留 OML 解析详情（IntoRunError 提取 Syntax/NotFound 内层消息为 detail）
                     .map_err(IntoRunError::into_run_err)
-                    .doing("load oml")
+                    .doing("load oml set")
                     .with_context(path.as_str())?;
-                // Skip disabled models
-                if !mdl.enable() {
+                // Skip disabled sets
+                if !set.enable() {
                     info_data!("oml disabled, skip: {} ", path);
                     continue;
                 }
                 info_data!("oml load success, from {} ", path);
-                for w_rule in mdl.rules().as_ref() {
+
+                let set_name = ModelName::from(set.name().as_str());
+                for w_rule in set.rules().as_ref() {
                     for r_path in wpl_index.rule_key().iter() {
                         if w_rule.matches(r_path.as_str()) {
                             self.rule_mdl_relation.update(
                                 r_path,
-                                mdl.name().as_str(),
+                                set_name.0.as_str(),
                                 w_rule.to_string().as_str(),
                             );
                         }
                     }
                 }
-                let key = ModelName::from(mdl.name().as_str());
-                let odm = DataModel::Object(mdl);
-                self.name_mdl_res.insert(key, odm);
+
+                // 每个 item 仍以限定名注册到扁平模型索引，保证 sink 的
+                // `oml = ["set"]` / `oml = ["set.item"]` matcher 都能工作。
+                for item in set.items() {
+                    let item_name = ModelName::from(item.model().name().as_str());
+                    self.item_set.insert(item_name.clone(), set_name.clone());
+                    self.name_mdl_res
+                        .insert(item_name, DataModel::Object(item.model().clone()));
+                }
+                self.set_res.insert(set_name, Arc::new(set));
             } else {
                 warn_data!("{} not exists", path)
             }
@@ -188,6 +199,26 @@ impl ResManager {
                 self.update_sink_mdl_index(&conf);
                 sink_route.add_route(conf.sink_group);
             }
+
+            // 一个 set 是订阅单元，只能属于一个 group；`set` + `set.item` 跨组绑定
+            // 会把 item 拆到两个 group，运行期会静默漏跑。
+            let split_sets = find_split_sets(self);
+            for split in &split_sets {
+                error_ctrl!(
+                    "oml set '{}' is bound to multiple sink_groups [{}]; one set must belong to exactly one group",
+                    split.set,
+                    split.sinks.join(", ")
+                );
+            }
+            if deny_duplicate_oml && !split_sets.is_empty() {
+                let first = &split_sets[0];
+                return Err(RunReason::core_conf().to_err().with_detail(format!(
+                    "oml set '{}' is bound to multiple sink_groups [{}]; fix the config or disable [validate].deny_duplicate_oml",
+                    first.set,
+                    first.sinks.join(", ")
+                )));
+            }
+
             self.sink_table = Some(sink_route.clone());
             op.mark_suc();
             Ok(LoadedSinkRoutes {

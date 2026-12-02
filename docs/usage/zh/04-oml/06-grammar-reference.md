@@ -22,24 +22,21 @@
 
 ## 注释
 
-OML 支持 `//` 单行注释和 `#` 单行注释。解析前由 `CommentParser::ignore_comment` 预处理剥离（见 `wp-motor/crates/wp-oml/src/parser/code.rs`），因此注释可出现在任意位置——语句之间、语句之后或同行——不影响以下语法：
+当前运行时预处理器只剥离**行首**的 `//` 单行注释和 `/* ... */` 块注释（见 `wp-motor/crates/wp-oml/src/parser/code.rs`）：
 
 ```oml
 // 顶层注释
-# 同样支持
 name : demo_alert
 rule : /demo/log
 ---
-// 头部与 body 的分隔符是 "---"
-field1 = read(f1) ;   // 行尾注释
-field2 = read(f2) ;   # 井号行尾注释
+field1 = read(f1) ;
 ```
 
 注意：
 
-- 注释在预处理阶段被移除，不会进入解析器
-- `tree-sitter-oml` 的 `comment` 规则同时识别 `#` 和 `//` 两种形式
-- 与 WPL 不同（WPL 因 `#[...]` 注解不能把 `#` 当注释），OML 没有注解语法，`#` 可作为注释标记
+- 行尾注释（`field = read(x) ; // note`）和 `#` 注释**尚未**纳入运行时预处理；
+- `tree-sitter-oml` 的 `comment` 规则会识别 `#` 和 `//`，仅用于编辑器高亮；
+- `[[item]]` 行尾允许 `//` / `#` 注释（item 头解析会消费到行尾）。
 
 ---
 
@@ -47,8 +44,13 @@ field2 = read(f2) ;   # 井号行尾注释
 
 ```ebnf
 oml               = name_decl, { head_decl }, sep_line,
-                    { static_block }, aggregate_item, { aggregate_item },
-                    [ sep_line ] ;
+                    { static_block }, body ;
+
+body              = item_section, { item_section }
+                  | aggregate_item, { aggregate_item }, [ sep_line ] ;
+
+item_section      = "[[", item_key, "]]", aggregate_item, { aggregate_item } ;
+item_key          = key_ident ;                 (* 不得包含 '.' *)
 
 name_decl         = "name", ":", obj_path ;
 head_decl         = enable_decl | rule_decl ;
@@ -72,9 +74,10 @@ target_name       = wild_key | "_" ;
 - `rule` 与 `enable` 都是可选的，顺序不限
 - `rule` 后面可以跟多个规则路径
 - `---` 是头部和主体之间的强制分隔线
-- `static` 必须位于 `---` 之后、普通聚合语句之前
-- 主体至少要有一条聚合语句
-- 结尾允许额外出现一个 `---`，但当前实现不会把它当作“隐私段开始”
+- `static` 必须位于 `---` 之后、普通聚合语句或 `[[item]]` 之前
+- 老格式：主体至少要有一条聚合语句，结尾允许额外出现一个 `---`
+- 新格式：每个 `[[item_key]]` 至少包含一条聚合语句；item 之间不能用 `---` 分隔
+- 有 `[[item]]` 时，每个 item 产出一份输出，输出名为 `set_name.item_key`；没有 `[[item]]` 时退化为单个隐式 item（输出名 = set 名）
 
 ---
 

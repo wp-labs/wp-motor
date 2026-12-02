@@ -45,6 +45,8 @@ pub use syntax::{
 };
 pub use types::model::DataModel;
 pub use types::model::ObjModel;
+pub use types::model::OmlItem;
+pub use types::model::OmlSet;
 pub use types::model::StubModel;
 pub use types::target::{BatchEvalTarget, EvaluationTarget, EvaluationTargetBuilder};
 mod syntax;

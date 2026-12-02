@@ -442,6 +442,299 @@ converted : chars = chars(done) ;
 }
 
 #[tokio::test(flavor = "current_thread")]
+async fn batch_oml_set_fans_out_all_items() {
+    use oml::parser::oml_parse_set_raw;
+    use wp_model_core::model::DataField;
+
+    let mut code = r#"
+name : web_outputs
+rule : /batch/set
+---
+
+[[x]]
+converted : chars = chars(x) ;
+
+[[y]]
+converted : chars = chars(y) ;
+"#;
+    let set = oml_parse_set_raw(&mut code).await.expect("parse oml set");
+    let mut sink_res = SinkResUnit::use_null();
+    sink_res.push_set(crate::resources::ResolvedSet::new(
+        Arc::new(set),
+        vec![0, 1],
+    ));
+
+    let mut group = FlexGroup::default();
+    group.name = "oml_set".to_string();
+    let mut dispatcher = SinkDispatcher::new(SinkGroupConf::Flexi(group), sink_res);
+
+    let sink_conf = SinkInstanceConf::null_new("sink".to_string(), TextFmt::Json, None);
+    let sink = SinkRuntime::new(
+        "./rescue".to_string(),
+        "sink".to_string(),
+        sink_conf,
+        SinkBackendType::Proxy(crate::sinks::builtin_factories::make_blackhole_sink()),
+        None,
+        Vec::new(),
+    );
+    dispatcher.append(sink);
+
+    let rule = crate::sinks::ProcMeta::WplName("/batch/set".to_string());
+    let mut rec = DataRecord::default();
+    rec.append(DataField::from_chars("src", "alpha"));
+    let batch = vec![SinkRecUnit::with_record(1, rule.clone(), Arc::new(rec))];
+
+    let mut cache = FieldQueryCache::default();
+    let outputs = dispatcher
+        .oml_proc_batch_async(batch, &InfraSinkAgent::use_null(), &mut cache, &rule)
+        .await
+        .unwrap();
+
+    assert_eq!(outputs.len(), 1);
+    let units = &outputs[0];
+    assert_eq!(units.len(), 2);
+    let names: Vec<String> = units
+        .iter()
+        .map(|u| match u.meta() {
+            crate::sinks::ProcMeta::OmlName(n) => n.clone(),
+            other => panic!("unexpected meta: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec!["web_outputs.x".to_string(), "web_outputs.y".to_string()]
+    );
+    for unit in units {
+        assert!(matches!(
+            unit.data().get_value("converted"),
+            Some(Value::Chars(_))
+        ));
+    }
+}
+
+async fn parse_set(code: &str) -> oml::language::OmlSet {
+    use oml::parser::oml_parse_set_raw;
+    let code = code.to_string();
+    let mut input = code.as_str();
+    oml_parse_set_raw(&mut input).await.expect("parse oml set")
+}
+
+async fn set_res_for(code: &str, items: Vec<usize>) -> SinkResUnit {
+    let set = parse_set(code).await;
+    let mut sink_res = SinkResUnit::use_null();
+    sink_res.push_set(crate::resources::ResolvedSet::new(Arc::new(set), items));
+    sink_res
+}
+
+fn dispatcher_with_one_sink(sink_res: SinkResUnit) -> SinkDispatcher {
+    let mut group = FlexGroup::default();
+    group.name = "oml_set".to_string();
+    let mut dispatcher = SinkDispatcher::new(SinkGroupConf::Flexi(group), sink_res);
+    dispatcher.append(SinkRuntime::new(
+        "./rescue".to_string(),
+        "sink".to_string(),
+        SinkInstanceConf::null_new("sink".to_string(), TextFmt::Json, None),
+        SinkBackendType::Proxy(crate::sinks::builtin_factories::make_blackhole_sink()),
+        None,
+        Vec::new(),
+    ));
+    dispatcher
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn multi_item_failure_is_isolated() {
+    use wp_model_core::model::DataField;
+
+    let code = r#"
+name : web_outputs
+rule : /batch/set
+---
+[[x]]
+converted : chars = read(foo) ;
+[[y]]
+_ = read(missing) ;
+"#;
+    let sink_res = set_res_for(code, vec![0, 1]).await;
+    let mut dispatcher = dispatcher_with_one_sink(sink_res);
+
+    let rule = crate::sinks::ProcMeta::WplName("/batch/set".to_string());
+    let mut rec = DataRecord::default();
+    rec.append(DataField::from_chars("foo", "ok"));
+    let batch = vec![SinkRecUnit::with_record(1, rule.clone(), Arc::new(rec))];
+
+    let mut cache = FieldQueryCache::default();
+    let outputs = dispatcher
+        .oml_proc_batch_async(batch, &InfraSinkAgent::use_null(), &mut cache, &rule)
+        .await
+        .unwrap();
+
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].len(), 1, "only item x should succeed");
+    assert!(matches!(
+        outputs[0][0].meta(),
+        crate::sinks::ProcMeta::OmlName(n) if n == "web_outputs.x"
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn subset_selection_runs_only_selected_item() {
+    use wp_model_core::model::DataField;
+
+    let code = r#"
+name : web_outputs
+rule : /batch/set
+---
+[[x]]
+converted : chars = chars(x) ;
+[[y]]
+converted : chars = chars(y) ;
+"#;
+    let sink_res = set_res_for(code, vec![1]).await;
+    let mut dispatcher = dispatcher_with_one_sink(sink_res);
+
+    let rule = crate::sinks::ProcMeta::WplName("/batch/set".to_string());
+    let mut rec = DataRecord::default();
+    rec.append(DataField::from_chars("src", "alpha"));
+    let batch = vec![SinkRecUnit::with_record(1, rule.clone(), Arc::new(rec))];
+
+    let mut cache = FieldQueryCache::default();
+    let outputs = dispatcher
+        .oml_proc_batch_async(batch, &InfraSinkAgent::use_null(), &mut cache, &rule)
+        .await
+        .unwrap();
+
+    assert_eq!(outputs.len(), 1);
+    assert_eq!(outputs[0].len(), 1);
+    assert!(matches!(
+        outputs[0][0].meta(),
+        crate::sinks::ProcMeta::OmlName(n) if n == "web_outputs.y"
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn multi_item_outputs_are_item_major() {
+    use wp_model_core::model::DataField;
+
+    let code = r#"
+name : web_outputs
+rule : /batch/set
+---
+[[x]]
+converted : chars = chars(x) ;
+[[y]]
+converted : chars = chars(y) ;
+"#;
+    let sink_res = set_res_for(code, vec![0, 1]).await;
+    let mut dispatcher = dispatcher_with_one_sink(sink_res);
+
+    let rule = crate::sinks::ProcMeta::WplName("/batch/set".to_string());
+    let mut rec1 = DataRecord::default();
+    rec1.append(DataField::from_chars("src", "alpha"));
+    let mut rec2 = DataRecord::default();
+    rec2.append(DataField::from_chars("src", "beta"));
+    let batch = vec![
+        SinkRecUnit::with_record(1, rule.clone(), Arc::new(rec1)),
+        SinkRecUnit::with_record(2, rule.clone(), Arc::new(rec2)),
+    ];
+
+    let mut cache = FieldQueryCache::default();
+    let outputs = dispatcher
+        .oml_proc_batch_async(batch, &InfraSinkAgent::use_null(), &mut cache, &rule)
+        .await
+        .unwrap();
+
+    let units = &outputs[0];
+    assert_eq!(units.len(), 4);
+    assert_eq!(
+        units.iter().map(|u| *u.id()).collect::<Vec<_>>(),
+        vec![1, 2, 1, 2]
+    );
+    let names: Vec<&str> = units
+        .iter()
+        .map(|u| match u.meta() {
+            crate::sinks::ProcMeta::OmlName(n) => n.as_str(),
+            other => panic!("unexpected meta: {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            "web_outputs.x",
+            "web_outputs.x",
+            "web_outputs.y",
+            "web_outputs.y"
+        ]
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn specific_set_wins_over_broad_set() {
+    use wp_model_core::model::DataField;
+
+    let broad = parse_set(
+        r#"
+name : broad
+rule : /benchmark/*
+---
+[[out]]
+mark : chars = chars(broad) ;
+"#,
+    )
+    .await;
+    let specific = parse_set(
+        r#"
+name : specific
+rule : /benchmark/benchmark_1
+---
+[[out]]
+mark : chars = chars(specific) ;
+"#,
+    )
+    .await;
+
+    let mut sink_res = SinkResUnit::use_null();
+    sink_res.push_set(crate::resources::ResolvedSet::new(Arc::new(broad), vec![0]));
+    sink_res.push_set(crate::resources::ResolvedSet::new(
+        Arc::new(specific),
+        vec![0],
+    ));
+    let mut dispatcher = dispatcher_with_one_sink(sink_res);
+
+    let rule = crate::sinks::ProcMeta::WplName("/benchmark/benchmark_1".to_string());
+    let mut rec = DataRecord::default();
+    rec.append(DataField::from_chars("src", "alpha"));
+    let batch = vec![SinkRecUnit::with_record(1, rule.clone(), Arc::new(rec))];
+    let mut cache = FieldQueryCache::default();
+    let outputs = dispatcher
+        .oml_proc_batch_async(batch, &InfraSinkAgent::use_null(), &mut cache, &rule)
+        .await
+        .unwrap();
+    assert_eq!(outputs[0].len(), 1);
+    assert!(matches!(
+        outputs[0][0].meta(),
+        crate::sinks::ProcMeta::OmlName(n) if n == "specific.out"
+    ));
+
+    let broad_only = crate::sinks::ProcMeta::WplName("/benchmark/other".to_string());
+    let mut rec = DataRecord::default();
+    rec.append(DataField::from_chars("src", "beta"));
+    let batch = vec![SinkRecUnit::with_record(
+        2,
+        broad_only.clone(),
+        Arc::new(rec),
+    )];
+    let outputs = dispatcher
+        .oml_proc_batch_async(batch, &InfraSinkAgent::use_null(), &mut cache, &broad_only)
+        .await
+        .unwrap();
+    assert_eq!(outputs[0].len(), 1);
+    assert!(matches!(
+        outputs[0][0].meta(),
+        crate::sinks::ProcMeta::OmlName(n) if n == "broad.out"
+    ));
+}
+
+#[tokio::test(flavor = "current_thread")]
 async fn batch_oml_transforms_records_for_all_sinks_async() {
     use wp_model_core::model::DataField;
 

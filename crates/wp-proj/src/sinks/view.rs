@@ -1,7 +1,6 @@
 use crate::compat::{ErrorOweBase, UvsFrom};
 use comfy_table::{Cell as TCell, Table};
-use oml::core::ConfADMExt;
-use oml::language::ObjModel;
+use oml::language::OmlSet;
 use orion_conf::ErrorWith;
 use orion_error::conversion::ToStructError;
 use orion_variate::EnvDict;
@@ -148,7 +147,8 @@ pub fn expand_route_rows(
                 let matcher = WildMatch::new(pat);
                 let mut matched = false;
                 for mdl in oml_map.iter() {
-                    if matcher.matches(mdl.name.as_str()) {
+                    if matcher.matches(mdl.name.as_str()) || matcher.matches(mdl.set_name.as_str())
+                    {
                         matched = true;
                         out.push(PipelineRow {
                             sink: sink_label.clone(),
@@ -203,31 +203,24 @@ pub async fn collect_oml_models(work_root: &str, dict: &EnvDict) -> RunResult<Ve
     let mut items = Vec::new();
     for path in files {
         let path_str = path.to_string_lossy().to_string();
-        let model = ObjModel::load(path_str.as_str())
+        let set = OmlSet::load(path_str.as_str())
             .await
             .owe(RunReason::from_rule())
             .with_context(path_str.as_str())
-            .doing("load oml model")?;
-        // Skip disabled models
-        if !model.enable() {
+            .doing("load oml set")?;
+        // Skip disabled sets
+        if !set.enable() {
             continue;
         }
-        let rules: Vec<String> = model
-            .rules()
-            .as_ref()
-            .iter()
-            .map(|r| r.to_string())
-            .collect();
-        let name_in_model = model.name().trim();
-        let name = if name_in_model.is_empty() {
-            path.file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or_default()
-                .to_string()
-        } else {
-            name_in_model.to_string()
-        };
-        items.push(OmlRule { name, rules });
+        let rules: Vec<String> = set.rules().as_ref().iter().map(|r| r.to_string()).collect();
+        let set_name = set.name().to_string();
+        for item in set.items() {
+            items.push(OmlRule {
+                name: item.model().name().to_string(),
+                set_name: set_name.clone(),
+                rules: rules.clone(),
+            });
+        }
     }
     Ok(items)
 }
@@ -246,6 +239,8 @@ pub struct PipelineRow {
 #[derive(Clone)]
 pub struct OmlRule {
     pub name: String,
+    /// 所属 set 名；旧文件与 `name` 相同。
+    pub set_name: String,
     pub rules: Vec<String>,
 }
 
@@ -287,6 +282,7 @@ mod tests {
         let row = sample_route_row();
         let oml = vec![OmlRule {
             name: "nginx_access".into(),
+            set_name: "nginx_access".into(),
             rules: vec!["r1".into()],
         }];
         let rows = expand_route_rows(&[row], &oml);

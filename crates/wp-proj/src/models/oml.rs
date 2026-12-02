@@ -1,7 +1,7 @@
 use crate::compat::{ErrorOweBase, UvsFrom};
 use futures_lite::future::block_on;
-use oml::language::ObjModel;
-use oml::parser::oml_parse_raw;
+use oml::language::OmlSet;
+use oml::parser::oml_parse_set_raw;
 use orion_conf::ErrorWith;
 use orion_error::conversion::ToStructError;
 use orion_variate::EnvDict;
@@ -141,12 +141,12 @@ fn validate_oml_files(oml_files: &[PathBuf]) -> OmlDiagnostics {
 
     for fp in oml_files {
         match parse_oml_file(fp) {
-            Ok(model) => {
-                let name = model.name().to_string();
+            Ok(set) => {
+                let name = set.name().to_string();
 
                 if let Some(prev_file) = names.get(&name) {
                     warnings.push(format!(
-                        "{}: duplicate OML model name '{}' (already defined in {})",
+                        "{}: duplicate OML set name '{}' (already defined in {})",
                         fp.display(),
                         name,
                         prev_file
@@ -155,23 +155,25 @@ fn validate_oml_files(oml_files: &[PathBuf]) -> OmlDiagnostics {
                     names.insert(name.clone(), fp.display().to_string());
                 }
 
-                if model.rules().is_empty() {
+                if set.rules().is_empty() {
                     warnings.push(format!(
-                        "{}: OML model '{}' declares no rule pattern and will never match a WPL rule",
+                        "{}: OML set '{}' declares no rule pattern and will never match a WPL rule",
                         fp.display(),
                         name
                     ));
                 }
 
                 // 静态审计：字段名看起来是 PII，但该字段没有挂任何隐私算子。
-                for suspect in oml::core::privacy_audit::suspects(&model) {
-                    warnings.push(format!(
-                        "{}: OML model '{}': field '{}' looks like {} but has no privacy operator (mask/mask_text/hash/tokenize)",
-                        fp.display(),
-                        suspect.model,
-                        suspect.target,
-                        suspect.hint
-                    ));
+                for item in set.items() {
+                    for suspect in oml::core::privacy_audit::suspects(item.model()) {
+                        warnings.push(format!(
+                            "{}: OML item '{}': field '{}' looks like {} but has no privacy operator (mask/mask_text/hash/tokenize)",
+                            fp.display(),
+                            suspect.model,
+                            suspect.target,
+                            suspect.hint
+                        ));
+                    }
                 }
             }
             Err(e) => errors.push(e),
@@ -192,14 +194,14 @@ fn validate_oml_files(oml_files: &[PathBuf]) -> OmlDiagnostics {
 ///
 /// On failure the returned message contains the file path, the 1-based
 /// line/column of the failure, the parser reason, and the offending snippet.
-fn parse_oml_file(path: &Path) -> Result<ObjModel, String> {
+fn parse_oml_file(path: &Path) -> Result<OmlSet, String> {
     let raw = std::fs::read_to_string(path)
         .map_err(|e| format!("{}: failed to read OML file: {}", path.display(), e))?;
 
     let masked = mask_comments(&raw);
     let mut data: &str = masked.as_str();
 
-    let parsed = block_on(oml_parse_raw(&mut data));
+    let parsed = block_on(oml_parse_set_raw(&mut data));
 
     // `oml_parse_raw` can succeed while leaving unparsed input behind (for
     // example when a second `---` separator appears mid-file). Any non-blank

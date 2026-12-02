@@ -1,24 +1,26 @@
 use crate::core::AsyncExpEvaluator;
 use crate::core::DataRecordRef;
-use crate::language::{EvalExp, ObjModel, PreciseEvaluator};
+use crate::language::{EvalExp, ObjModel, OmlItem, OmlSet, PreciseEvaluator};
 use crate::parser::error::OMLCodeErrorTait;
 use crate::parser::keyword::{kw_head_sep_line, kw_oml_enable, kw_oml_name, kw_static};
 use crate::parser::oml_aggregate::oml_aggregate;
 use crate::parser::static_ctx::{ModelScope, clear_symbols, install_symbols};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use winnow::ascii::multispace0;
+use winnow::ascii::{multispace0, multispace1, space0, till_line_ending};
 use winnow::combinator::repeat;
 use winnow::error::{ContextError, ErrMode, StrContext, StrContextValue};
 use winnow::stream::Stream;
+use winnow::token::{literal, take_while};
 use wp_error::{OMLCodeError, OMLCodeResult};
 use wp_knowledge::cache::FieldQueryCache;
 use wp_model_core::model::{DataField, DataRecord, Value};
 use wp_primitives::Parser;
 use wp_primitives::WResult;
-use wp_primitives::atom::{take_obj_path, take_var_name};
+use wp_primitives::atom::take_var_name;
 use wp_primitives::symbol::symbol_colon;
 use wp_primitives::utils::get_scope;
+use wp_specs::WildArray;
 use wpl::parser::utils::peek_str;
 
 use super::keyword::kw_oml_rule;
@@ -36,8 +38,33 @@ pub async fn oml_parse_raw(data: &mut &str) -> WResult<ObjModel> {
     Ok(model)
 }
 
+/// 解析一个 OML set（`name` + `rule` + N 个 `[[item]]`），并完成 static 求值与同步标记计算。
+pub async fn oml_parse_set_raw(data: &mut &str) -> WResult<OmlSet> {
+    let mut set = oml_conf_set.parse_next(data)?;
+    if !data.trim().is_empty() {
+        return Err(cut_err("oml set", "unexpected trailing content"));
+    }
+    let static_items = std::mem::take(&mut set.static_items);
+    let const_fields = materialize_static_items(&static_items).await?;
+    let _scope = ModelScope::enter(&set.name);
+    for item in &mut set.items {
+        rewrite_static_references(&mut item.model, &const_fields)?;
+        item.model.set_static_fields(const_fields.clone());
+        compute_sync_flags(&mut item.model);
+    }
+    set.set_static_fields(const_fields);
+    Ok(set)
+}
+
 pub async fn oml_parse(data: &mut &str, tag: &str) -> OMLCodeResult<ObjModel> {
     match oml_parse_raw(data).await {
+        Ok(o) => Ok(o),
+        Err(e) => Err(OMLCodeError::from_syntax(e, data, tag)),
+    }
+}
+
+pub async fn oml_parse_set(data: &mut &str, tag: &str) -> OMLCodeResult<OmlSet> {
+    match oml_parse_set_raw(data).await {
         Ok(o) => Ok(o),
         Err(e) => Err(OMLCodeError::from_syntax(e, data, tag)),
     }
@@ -58,44 +85,68 @@ impl Drop for StaticSymbolGuard {
     }
 }
 
-pub fn oml_conf_code(data: &mut &str) -> WResult<ObjModel> {
-    let _static_symbol_guard = StaticSymbolGuard::new();
-    let name = oml_conf_head.parse_next(data)?;
-    let _model_scope = ModelScope::enter(&name);
-    debug_rule!("obj model: {} begin ", name);
-    let mut a_items = ObjModel::new(name);
+struct ModelHead {
+    name: String,
+    enable: bool,
+    rules: Vec<String>,
+}
 
-    // Parse optional config items (enable and rule) in any order
+fn parse_model_head(data: &mut &str) -> WResult<ModelHead> {
+    let name = oml_conf_head.parse_next(data)?;
+    let mut enable = true;
+    let mut rules = Vec::new();
     loop {
         multispace0.parse_next(data)?;
         let ck = data.checkpoint();
         // Try to parse enable first (to avoid 'enable' being consumed as a rule path)
         if oml_conf_enable.parse_next(data).is_ok_and(|en| {
-            a_items.set_enable(en);
+            enable = en;
             true
         }) {
             continue;
         }
         data.reset(&ck);
         // Try to parse rules
-        if oml_conf_rules.parse_next(data).is_ok_and(|rules| {
-            a_items.bind_rules(Some(rules));
+        if oml_conf_rules.parse_next(data).is_ok_and(|r| {
+            rules = r;
             true
         }) {
             continue;
         }
         data.reset(&ck);
-        // Neither enable nor rules found, break
         break;
+    }
+    Ok(ModelHead {
+        name,
+        enable,
+        rules,
+    })
+}
+
+pub fn oml_conf_code(data: &mut &str) -> WResult<ObjModel> {
+    let _static_symbol_guard = StaticSymbolGuard::new();
+    let head = parse_model_head(data)?;
+    let _model_scope = ModelScope::enter(&head.name);
+    debug_rule!("obj model: {} begin ", head.name);
+
+    let mut a_items = ObjModel::new(head.name);
+    a_items.set_enable(head.enable);
+    if !head.rules.is_empty() {
+        a_items.bind_rules(Some(head.rules));
     }
     debug_rule!("obj model: rules loaded!");
 
     kw_head_sep_line.parse_next(data)?;
 
     let static_items = parse_static_blocks(data)?;
+    if peek_str("[[", data).is_ok() {
+        return Err(cut_err(
+            "multi-item OML",
+            "use OmlSet::load / oml_parse_set_raw for [[item]] syntax",
+        ));
+    }
     let mut items: Vec<EvalExp> = repeat(1.., oml_aggregate).parse_next(data)?;
     debug_rule!("obj model: aggregate item  loaded!");
-    //repeat(1.., terminated(oml_aggregate, symbol_semicolon)).parse_next(data)?;
     a_items.items.append(&mut items);
     a_items.static_items = static_items;
 
@@ -105,6 +156,12 @@ pub fn oml_conf_code(data: &mut &str) -> WResult<ObjModel> {
 
     multispace0.parse_next(data)?;
     if !data.is_empty() {
+        if peek_str("[[", data).is_ok() {
+            return Err(cut_err(
+                "multi-item OML",
+                "use OmlSet::load / oml_parse_set_raw for [[item]] syntax",
+            ));
+        }
         if peek_str("---", data).is_ok() {
             kw_head_sep_line.parse_next(data)?;
         } else {
@@ -113,6 +170,162 @@ pub fn oml_conf_code(data: &mut &str) -> WResult<ObjModel> {
         }
     }
     Ok(a_items)
+}
+
+/// 解析 OML set：`name` + 可选 `rule`/`enable` + `---` + set 级 static + N 个 `[[item]]`。
+///
+/// 无 `[[item]]` 时退化为旧格式：整个 body 作为隐式单 item，item 限定名 = set 名。
+pub fn oml_conf_set(data: &mut &str) -> WResult<OmlSet> {
+    let _static_symbol_guard = StaticSymbolGuard::new();
+    let ModelHead {
+        name,
+        enable,
+        rules,
+    } = parse_model_head(data)?;
+    let _model_scope = ModelScope::enter(&name);
+
+    kw_head_sep_line.parse_next(data)?;
+    let set_static = parse_static_blocks(data)?;
+
+    let mut items = Vec::new();
+    multispace0.parse_next(data)?;
+
+    if peek_str("[[", data).is_ok() {
+        loop {
+            multispace0.parse_next(data)?;
+            if peek_str("[[", data).is_err() {
+                break;
+            }
+            let key = oml_item_head(data)?;
+            if items.iter().any(|i: &OmlItem| i.key() == &key) {
+                return Err(cut_err("oml item", "duplicate [[item]] key"));
+            }
+            let model = parse_item_body(data, &name, &key, &rules, enable, true)?;
+            items.push(OmlItem::new(key, model));
+        }
+        multispace0.parse_next(data)?;
+        if peek_str("---", data).is_ok() {
+            kw_head_sep_line.parse_next(data)?;
+        }
+        ensure_no_trailing_item(data)?;
+    } else {
+        let model = parse_item_body(data, &name, &name, &rules, enable, false)?;
+        items.push(OmlItem::new(name.clone(), model));
+        multispace0.parse_next(data)?;
+        if peek_str("[[", data).is_ok() {
+            return Err(cut_err(
+                "oml set",
+                "legacy body cannot be mixed with [[item]] sections",
+            ));
+        }
+        if peek_str("---", data).is_ok() {
+            kw_head_sep_line.parse_next(data)?;
+        }
+        ensure_no_trailing_item(data)?;
+    }
+
+    if items.is_empty() {
+        return Err(cut_err("oml set", "set requires at least one item"));
+    }
+
+    let mut set = OmlSet::new(name, WildArray::new1(rules), enable, items);
+    set.static_items = set_static;
+    Ok(set)
+}
+
+/// `[[key]]` item 头：必须独占一行（允许行尾空白与行内注释）。
+pub fn oml_item_head(data: &mut &str) -> WResult<String> {
+    let _ = multispace0.parse_next(data)?;
+    literal("[[")
+        .context(StrContext::Label("oml item head"))
+        .context(StrContext::Expected(StrContextValue::Description(
+            "need '[['",
+        )))
+        .parse_next(data)?;
+    let key = take_while(1.., ('0'..='9', 'A'..='Z', 'a'..='z', ['_', '-', '/']))
+        .context(StrContext::Label("oml item key"))
+        .context(StrContext::Expected(StrContextValue::Description(
+            "item key must match [A-Za-z0-9_-/]+ and must not contain '.'",
+        )))
+        .parse_next(data)?;
+    literal("]]")
+        .context(StrContext::Expected(StrContextValue::Description(
+            "need ']]'",
+        )))
+        .parse_next(data)?;
+
+    space0.parse_next(data)?;
+    if !data.is_empty() && !data.starts_with('\n') && !data.starts_with('\r') {
+        let rest = data.trim_start();
+        if !(rest.starts_with("//") || rest.starts_with('#')) {
+            return Err(cut_err(
+                "oml item head",
+                "item head must occupy its own line",
+            ));
+        }
+        let _ = till_line_ending.parse_next(data)?;
+    }
+    Ok(key.to_string())
+}
+
+fn parse_item_body(
+    data: &mut &str,
+    set_name: &str,
+    key: &str,
+    rules: &[String],
+    enable: bool,
+    explicit: bool,
+) -> WResult<ObjModel> {
+    let model_name = if explicit {
+        format!("{}.{}", set_name, key)
+    } else {
+        set_name.to_string()
+    };
+    let mut model = ObjModel::new(model_name);
+    if !rules.is_empty() {
+        model.bind_rules(Some(rules.to_vec()));
+    }
+    model.set_enable(enable);
+
+    let mut items = Vec::new();
+    loop {
+        multispace0.parse_next(data)?;
+        if data.is_empty() {
+            break;
+        }
+        if peek_str("[[", data).is_ok() || peek_str("---", data).is_ok() {
+            break;
+        }
+        items.push(oml_aggregate.parse_next(data)?);
+    }
+    if items.is_empty() {
+        return Err(cut_err(
+            "oml item",
+            "item requires at least one aggregate item",
+        ));
+    }
+    model.items = items;
+    let has_temp = check_temp_fields(&model.items);
+    model.set_has_temp_fields(has_temp);
+    Ok(model)
+}
+
+fn ensure_no_trailing_item(data: &mut &str) -> Result<(), ErrMode<ContextError>> {
+    multispace0.parse_next(data)?;
+    if peek_str("[[", data).is_ok() {
+        return Err(cut_err(
+            "oml set",
+            "separator between items is not allowed; use [[key]] only",
+        ));
+    }
+    Ok(())
+}
+
+fn cut_err(label: &'static str, desc: &'static str) -> ErrMode<ContextError> {
+    let mut err = ContextError::new();
+    err.push(StrContext::Label(label));
+    err.push(StrContext::Expected(StrContextValue::Description(desc)));
+    ErrMode::Cut(err)
 }
 
 /// Check if any evaluation expression has a target field starting with "__"
@@ -732,10 +945,19 @@ pub fn oml_conf_head(data: &mut &str) -> WResult<String> {
     let (_, _, name) = (
         kw_oml_name,
         symbol_colon,
-        take_obj_path.context(StrContext::Label("oml name")),
+        take_set_name.context(StrContext::Label("oml name")),
     )
         .parse_next(data)?;
     Ok(name.to_string())
+}
+
+/// set 名：`[A-Za-z0-9_/-]+`，禁止 `.`（`.` 保留为 `set.item` 限定符）。
+fn take_set_name<'a>(input: &mut &'a str) -> WResult<&'a str> {
+    let _ = multispace0.parse_next(input)?;
+    let key =
+        take_while(1.., ('0'..='9', 'A'..='Z', 'a'..='z', ['_', '/', '-'])).parse_next(input)?;
+    let _ = multispace1.parse_next(input)?;
+    Ok(key)
 }
 pub fn oml_conf_rules(data: &mut &str) -> WResult<Vec<String>> {
     multispace0.parse_next(data)?;
@@ -747,9 +969,6 @@ pub fn oml_conf_rules(data: &mut &str) -> WResult<Vec<String>> {
 
 /// Custom rule path parser that checks for reserved keywords
 fn oml_rule_path<'a>(input: &mut &'a str) -> WResult<&'a str> {
-    use winnow::ascii::multispace1;
-    use winnow::token::take_while;
-
     multispace0.parse_next(input)?;
     // Check if it's a reserved keyword before parsing
     let trimmed = input.trim_start();
@@ -757,8 +976,12 @@ fn oml_rule_path<'a>(input: &mut &'a str) -> WResult<&'a str> {
         // Return backtrack error to stop repeat
         return Err(winnow::error::ErrMode::Backtrack(ContextError::new()));
     }
-    let key =
-        take_while(1.., ('0'..='9', 'A'..='Z', 'a'..='z', ['_', '/', '*'])).parse_next(input)?;
+    // 与 WPL `take_exact_path` 对齐：允许 '-' 与 '.'。
+    let key = take_while(
+        1..,
+        ('0'..='9', 'A'..='Z', 'a'..='z', ['_', '/', '*', '-', '.']),
+    )
+    .parse_next(input)?;
     multispace1.parse_next(input)?;
     Ok(key)
 }
@@ -786,7 +1009,7 @@ pub fn oml_conf_enable(data: &mut &str) -> WResult<bool> {
 #[cfg(test)]
 mod tests {
     use crate::core::AsyncDataTransformer;
-    use crate::parser::oml_conf::{oml_parse_raw, oml_parse_syntax_raw};
+    use crate::parser::oml_conf::{oml_parse_raw, oml_parse_set_raw, oml_parse_syntax_raw};
     use crate::parser::utils::for_test::{assert_oml_parse, assert_oml_parse_ext};
     use wp_primitives::Parser;
     use wp_primitives::WResult as ModalResult;
@@ -1771,5 +1994,190 @@ w = read(/a/b/[0]/1);
         oml_parse_syntax_raw.parse_next(&mut code)?;
         assert!(code.trim().is_empty());
         Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_set_multi_item_parses() -> ModalResult<()> {
+        use crate::core::AsyncDataTransformer;
+        use wp_knowledge::cache::FieldQueryCache;
+        use wp_model_core::model::{DataField, DataRecord, Value};
+
+        let mut code = r#"
+name : web_outputs
+rule : abc-1 /nginx/*
+---
+static {
+    HOST = chars("web-01");
+}
+
+[[x]]
+uri : chars = read(request_uri) ;
+host : chars = HOST ;
+
+[[y]]
+user : chars = read(remote_user) ;
+host : chars = HOST ;
+"#;
+        let set = oml_parse_set_raw(&mut code).await?;
+        assert_eq!(set.name().as_str(), "web_outputs");
+        assert_eq!(set.items().len(), 2);
+        assert_eq!(set.items()[0].key().as_str(), "x");
+        assert_eq!(set.items()[0].model().name().as_str(), "web_outputs.x");
+        assert_eq!(set.items()[1].key().as_str(), "y");
+        assert_eq!(set.items()[1].model().name().as_str(), "web_outputs.y");
+        assert!(set.is_match("abc-1"));
+        assert!(set.is_match("/nginx/access"));
+        assert_eq!(set.best_match_len("/nginx/access"), Some("/nginx/*".len()));
+        assert!(code.trim().is_empty());
+
+        let mut rec = DataRecord::default();
+        rec.append(DataField::from_chars("request_uri", "/a"));
+        let out = set
+            .item("x")
+            .expect("item x")
+            .transform_ref_async(&rec, &mut FieldQueryCache::default())
+            .await;
+        assert!(matches!(
+            out.get_value("host"),
+            Some(Value::Chars(v)) if v == "web-01"
+        ));
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_set_legacy_single_item() -> ModalResult<()> {
+        let mut code = "name : nginx\nrule : /nginx/*\n---\n* : auto = take() ;\n";
+        let set = oml_parse_set_raw(&mut code).await?;
+        assert_eq!(set.items().len(), 1);
+        assert_eq!(set.items()[0].key().as_str(), "nginx");
+        assert_eq!(set.items()[0].model().name().as_str(), "nginx");
+        assert!(code.trim().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_set_duplicate_item_key_fails() {
+        let mut code = "name : s\n---\n[[x]]\na = read(a);\n[[x]]\nb = read(b);\n";
+        assert!(oml_parse_set_raw(&mut code).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_set_empty_item_fails() {
+        let mut code = "name : s\n---\n[[x]]\n[[y]]\na = read(a);\n";
+        assert!(oml_parse_set_raw(&mut code).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_item_head_must_be_alone_on_line() {
+        let mut code = "name : s\n---\n[[x]] a = read(a);\n";
+        assert!(oml_parse_set_raw(&mut code).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_rule_and_name_allow_dash_and_dot() -> ModalResult<()> {
+        let mut code = "name : nginx-1\nrule : pkg/v1.2-rc1\n---\nx = read(a);\n";
+        let model = oml_parse_raw(&mut code).await?;
+        assert_eq!(model.name().as_str(), "nginx-1");
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_separator_accepts_more_than_three_dashes() -> ModalResult<()> {
+        let mut code = "name : s\nrule : r\n----\nx = read(a);\n----\n";
+        let model = oml_parse_raw(&mut code).await?;
+        assert_eq!(model.items.len(), 1);
+        assert!(code.trim().is_empty());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_legacy_body_mixed_with_item_fails() {
+        let mut code = "name : s\n---\na = read(a);\n[[x]]\nb = read(b);\n";
+        assert!(oml_parse_set_raw(&mut code).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_separator_between_items_fails() {
+        let mut code = "name : s\n---\n[[x]]\na = read(a);\n---\n[[y]]\nb = read(b);\n";
+        assert!(oml_parse_set_raw(&mut code).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_single_model_parser_rejects_item_syntax() {
+        let mut code = "name : s\n---\n[[x]]\na = read(a);\n";
+        assert!(oml_parse_raw(&mut code).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_item_key_charset() -> ModalResult<()> {
+        // '-' 与 '/' 允许
+        let mut code = "name : s\n---\n[[x-y/z]]\na = read(a);\n";
+        let set = oml_parse_set_raw(&mut code).await?;
+        assert_eq!(set.items()[0].key().as_str(), "x-y/z");
+
+        // '.' 保留给 set.item 限定符，item key 不得包含
+        let mut code = "name : s\n---\n[[x.y]]\na = read(a);\n";
+        assert!(oml_parse_set_raw(&mut code).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_item_header_accepts_trailing_comment() -> ModalResult<()> {
+        let mut code = "name : s\n---\n[[x]] // note\na = read(a);\n[[y]] # note\nb = read(b);\n";
+        let set = oml_parse_set_raw(&mut code).await?;
+        assert_eq!(set.items().len(), 2);
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_empty_set_fails() {
+        let mut code = "name : s\nrule : r\n---\n";
+        assert!(oml_parse_set_raw(&mut code).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_set_name_with_dot_fails() {
+        let mut code = "name : a.b\nrule : r\n---\n[[x]]\na = read(a);\n";
+        assert!(oml_parse_set_raw(&mut code).await.is_err());
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_set_enable_false() -> ModalResult<()> {
+        let mut code = "name : s\nenable : false\n---\n[[x]]\na = read(a);\n";
+        let set = oml_parse_set_raw(&mut code).await?;
+        assert!(!set.enable());
+        assert_eq!(set.items().len(), 1);
+        assert!(!set.items()[0].model().enable());
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_set_static_is_shared_by_all_items() -> ModalResult<()> {
+        let mut code = r#"
+name : s
+---
+static {
+    HOST = chars("web-01");
+}
+[[x]]
+a = read(a) ;
+[[y]]
+b = read(b) ;
+"#;
+        let set = oml_parse_set_raw(&mut code).await?;
+        for item in set.items() {
+            assert!(
+                item.model().static_fields().contains_key("HOST"),
+                "missing HOST in {}",
+                item.model().name()
+            );
+        }
+        Ok(())
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_set_trailing_content_fails() {
+        let mut code = "name : s\n---\n[[x]]\na = read(a);\njunk\n";
+        assert!(oml_parse_set_raw(&mut code).await.is_err());
     }
 }

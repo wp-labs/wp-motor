@@ -27,7 +27,8 @@ pub mod types;
 
 pub use core::evaluator::transform::pipe::detokenize;
 pub use core::{AsyncDataTransformer, AsyncExpEvaluator, AsyncFieldExtractor, DataRecordRef};
-pub use parser::oml_parse_raw;
+pub use language::{OmlItem, OmlSet};
+pub use parser::{oml_parse_raw, oml_parse_set_raw};
 pub use privacy::{
     clear_secrets, get_secret, normalize_secret_name, set_secret, set_secret_str,
     set_secrets_from_env_dict, set_secrets_from_pairs,
