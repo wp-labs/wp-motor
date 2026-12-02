@@ -10,6 +10,7 @@
 | `file` | 输出到本地文件（支持按容量滚动、gzip/zip 归档） | [文件 Sink 配置](./12-file_sink.md) |
 | `syslog` | 输出到 Syslog 服务器 (UDP/TCP) | [Syslog Sink 配置](./13-syslog_sink.md) |
 | `tcp` | 输出到 TCP 服务端 | [TCP Sink 配置](./15-tcp_sink.md) |
+| `udp` | 输出到 UDP 服务端（每条消息一个数据报） | [UDP Sink 配置](./22-udp_sink.md) |
 | `arrow-ipc` | 输出为 Arrow IPC 帧（TCP） | [Arrow IPC Sink 配置](./20-arrow_ipc_sink.md) |
 | `arrow-file` | 输出 Arrow IPC 帧到本地文件 | [Arrow File Sink](./21-arrow_file_sink.md) |
 | `kafka` | 输出到 Kafka | [Kafka Sink 配置](./18-kafka_sink.md) |

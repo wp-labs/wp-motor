@@ -109,6 +109,28 @@ mod tests {
         assert!(raw_body.contains("fmt = \"raw\""));
     }
 
+    /// 新工程初始化必须自动生成 udp_sink 模板（来自内建注册表，而不是手写静态文件）。
+    #[test]
+    fn init_templates_includes_udp_sink() {
+        let temp = temp_workdir();
+        init_definitions(temp.path()).expect("init templates");
+
+        let udp = registered_templates()
+            .into_iter()
+            .find(|t| t.connectors.iter().any(|def| def.id == "udp_sink"))
+            .expect("udp sink template");
+        assert_eq!(udp.scope, ConnectorScope::Sink);
+
+        let path = temp
+            .path()
+            .join(format!("connectors/sink.d/{}", udp.file_name));
+        let body = fs::read_to_string(path).expect("read udp template");
+        assert!(body.contains("id = \"udp_sink\""), "body: {body}");
+        assert!(body.contains("type = \"udp\""), "body: {body}");
+        assert!(body.contains("fmt = \"raw\""), "body: {body}");
+        assert!(body.contains("send_buffer_size"), "body: {body}");
+    }
+
     #[test]
     fn init_templates_does_not_overwrite_existing_file() {
         let temp = temp_workdir();

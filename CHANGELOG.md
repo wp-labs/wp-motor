@@ -5,6 +5,12 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.46.0] - 2026-12-02
+
+### Added
+
+- **`udp` 内建 sink**：`type = "udp"` 与 `tcp` 一样由 `register_builtin_factories()` 自动注册，新工程初始化时也会自动生成 `udp_sink` 连接器模板。参数：`addr`（必填，支持 IPv4/IPv6 与域名）、`port`（默认 514）、`fmt`（默认 `raw`）、`send_buffer_size`（默认 65536，1–64MiB）。每条消息一个独立 datagram，无分帧 / TLS / 重连；`oml_name` 按文本 sink 约定追加为 `wp_oml_name`。文档：[UDP Sink](./docs/usage/zh/05-connectors/02-sinks/22-udp_sink.md)。
+
 ## [1.45.1] - 2026-12-02
 
 ### Fixed
