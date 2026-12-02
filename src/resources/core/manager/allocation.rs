@@ -87,6 +87,33 @@ impl ResManager {
     }
 }
 
+impl ResManager {
+    pub fn ins_engine_res(
+        &mut self,
+        agent: SinkRouteAgent,
+        stat_reqs: Vec<StatReq>,
+    ) -> RunResult<()> {
+        self.route_agent = Some(agent);
+        let wpl_space = self
+            .wpl_space
+            .clone()
+            .ok_or(RunReason::validation_error())?;
+        let mut idx_keeper = ResourceIndexer::default();
+        let parser_map = build_global_parser_map(&wpl_space.packages)?;
+        for wpl_pkg in wpl_space.packages.iter() {
+            let mut parsers = multi_code_ins_parse_units(
+                self,
+                wpl_pkg,
+                &mut idx_keeper,
+                stat_reqs.clone(),
+                &parser_map,
+            )?;
+            self.parse_units.append(&mut parsers);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -127,6 +154,9 @@ b : chars = read(b) ;
         res
     }
 
+    // FlexGroup 含私有字段（parallel），跨 crate 无法用 struct update 语法构造，
+    // 只能先 Default 再逐字段赋值。
+    #[allow(clippy::field_reassign_with_default)]
     fn route_conf(oml: &[&str]) -> SinkRouteConf {
         let mut conf = SinkRouteConf::default();
         conf.sink_group = FlexGroup::default();
@@ -231,32 +261,5 @@ b : chars = read(b) ;
             .associate_model(&SinkID::from("b"), ModelName::from("web_outputs.y"));
 
         assert!(find_split_sets(&res).is_empty());
-    }
-}
-
-impl ResManager {
-    pub fn ins_engine_res(
-        &mut self,
-        agent: SinkRouteAgent,
-        stat_reqs: Vec<StatReq>,
-    ) -> RunResult<()> {
-        self.route_agent = Some(agent);
-        let wpl_space = self
-            .wpl_space
-            .clone()
-            .ok_or(RunReason::validation_error())?;
-        let mut idx_keeper = ResourceIndexer::default();
-        let parser_map = build_global_parser_map(&wpl_space.packages)?;
-        for wpl_pkg in wpl_space.packages.iter() {
-            let mut parsers = multi_code_ins_parse_units(
-                self,
-                wpl_pkg,
-                &mut idx_keeper,
-                stat_reqs.clone(),
-                &parser_map,
-            )?;
-            self.parse_units.append(&mut parsers);
-        }
-        Ok(())
     }
 }
