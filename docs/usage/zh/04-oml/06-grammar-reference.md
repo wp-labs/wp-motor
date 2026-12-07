@@ -268,7 +268,7 @@ flag = @message | starts_with('ERROR') | map_to(true) ;
 ```ebnf
 object_expr       = "object", "{", object_item, { object_item }, "}" ;
 object_item       = object_targets, "=", object_value, [ ";" ] ;
-object_targets    = ident, { ",", ident }, [ ":", data_type ] ;
+object_targets    = ( ident | "*" ), { ",", ident }, [ ":", data_type ] ;
 object_value      = read_expr | take_expr | value_expr | builtin_fun | static_ref
                   | object_expr | array_expr ;
 
@@ -282,6 +282,7 @@ collect_expr      = "collect", var_get ;
 **说明**
 
 - `object { ... }` 子项值支持 `read/take`、值字面量、`Now::*`、静态符号，以及嵌套 `object { ... }` 与 `array { ... }` 字面量
+- `* = read(<字段>)` 是对象展开成员：把源 `obj` 字段的全部键值原样合并到当前对象（源字段缺失时什么都不写；后续具名成员会覆盖同名键）
 - `array { ... }` 元素为完整的 object / 值表达式，求值后收集为对象数组（元素字段名不进入 JSON 输出）
 - `collect` 的输入来源是一个 `var_get`（按 keys 收集为数组）
 
@@ -310,6 +311,13 @@ signatures = array {
 } ;
 
 ports : array = collect read(keys:[sport, dport]) ;
+
+// 整对象透传 + 注入（配合 WPL `json(obj@metric, ...)`）：
+// 契约里未声明的动态 label 原样保留，同时注入选择类 label。
+metric : obj = object {
+    * = read(metric) ;
+    tenant_id = read(option:[tenant_id]) ;
+} ;
 ```
 
 ---

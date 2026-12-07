@@ -265,7 +265,7 @@ flag = @message | starts_with('ERROR') | map_to(true) ;
 ```ebnf
 object_expr       = "object", "{", object_item, { object_item }, "}" ;
 object_item       = object_targets, "=", object_value, [ ";" ] ;
-object_targets    = ident, { ",", ident }, [ ":", data_type ] ;
+object_targets    = ( ident | "*" ), { ",", ident }, [ ":", data_type ] ;
 object_value      = read_expr | take_expr | value_expr | builtin_fun | static_ref
                   | object_expr | array_expr ;
 
@@ -279,6 +279,7 @@ collect_expr      = "collect", var_get ;
 **Notes**
 
 - `object { ... }` sub-values support `read/take`, value literals, `Now::*`, static symbols, and nested `object { ... }` / `array { ... }` literals
+- `* = read(<field>)` is an object spread member: it merges every key/value of the source `obj` field into the current object (missing source writes nothing; later named members override duplicate keys)
 - `array { ... }` elements are full object/value expressions, collected into an object array (element field names are not emitted in JSON output)
 - `collect` always takes a `var_get` source (collects fields by keys into an array)
 
@@ -307,6 +308,14 @@ signatures = array {
 } ;
 
 ports : array = collect read(keys:[sport, dport]) ;
+
+// Whole-object passthrough + injection (with WPL `json(obj@metric, ...)`):
+// dynamic labels absent from the contract are preserved, while selection
+// labels are injected.
+metric : obj = object {
+    * = read(metric) ;
+    tenant_id = read(option:[tenant_id]) ;
+} ;
 ```
 
 ---

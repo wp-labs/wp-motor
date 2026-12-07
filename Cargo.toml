@@ -54,7 +54,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.46.0" # @gxl:set(version)
+version = "1.47.0" # @gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 
@@ -383,7 +383,7 @@ wp-model-core = "0.10"
 
 # --- External: Infrastructure Libraries ---
 wp-log = "0.5"
-wp-lang = "0.9"
+wp-lang = "0.10"
 wp-error = "0.13"
 wp-specs = "0.13"
 wp-conf-base = "0.7"

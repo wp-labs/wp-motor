@@ -89,7 +89,11 @@ pub fn oml_map(data: &mut &str) -> WResult<MapOperation> {
 
 #[cfg(test)]
 mod tests {
-    use crate::language::NestedAccessor;
+    use crate::AsyncFieldExtractor;
+    use crate::DataRecordRef;
+    use crate::language::{EvaluationTarget, NestedAccessor};
+    use wp_model_core::model::types::value::ObjectValue;
+    use wp_model_core::model::{DataField, DataRecord, DataType, FieldStorage, Value};
     use wp_primitives::Parser;
     use wp_primitives::WResult;
 
@@ -106,6 +110,79 @@ mod tests {
      "#;
         assert_oml_parse(&mut code, oml_map);
         Ok(())
+    }
+
+    #[test]
+    fn test_oml_map_spread_member() -> WResult<()> {
+        // issue #382：`* = read(<obj>)` 展开源对象成员
+        let mut code = r#"
+            object {
+                * = read(metric);
+                tenant_id = read(option:[tenant_id]);
+            }
+     "#;
+        let map = oml_map.parse_next(&mut code)?;
+        assert!(code.trim().is_empty(), "remain: {:?}", code);
+        let names: Vec<String> = map.subs().iter().map(|b| b.target().safe_name()).collect();
+        assert_eq!(names, vec!["*", "tenant_id"]);
+        Ok(())
+    }
+
+    #[test]
+    fn test_oml_map_spread_display_round_trip() -> WResult<()> {
+        let mut code = r#"
+            object {
+                * = read(metric);
+                tenant_id = read(option:[tenant_id]);
+            }
+     "#;
+        let map = oml_map.parse_next(&mut code)?;
+        let rendered = map.to_string();
+        let mut again: &str = rendered.as_str();
+        let reparsed = oml_map.parse_next(&mut again)?;
+        assert_eq!(map, reparsed);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_oml_map_spread_async_evaluation() {
+        let mut code = r#"
+            object {
+                * = read(metric);
+                tenant_id = read(option:[tenant_id]);
+            }
+     "#;
+        let map = oml_map.parse_next(&mut code).expect("parse map");
+
+        let mut metric = ObjectValue::new();
+        metric.insert(
+            "op".to_string(),
+            FieldStorage::from_owned(DataField::from_chars("op", "read")),
+        );
+        metric.insert(
+            "backend".to_string(),
+            FieldStorage::from_owned(DataField::from_chars("backend", "wal")),
+        );
+        let src_record = DataRecord::from(vec![
+            FieldStorage::from_owned(DataField::from_obj("metric", metric)),
+            FieldStorage::from_owned(DataField::from_chars("tenant_id", "t-1")),
+        ]);
+        let mut src = DataRecordRef::from(&src_record);
+        let mut dst = DataRecord::default();
+        let target = EvaluationTarget::new("metric".to_string(), DataType::Obj);
+
+        let field = map
+            .extract_one_async(&target, &mut src, &mut dst)
+            .await
+            .expect("async map result");
+        let Value::Obj(obj) = field.get_value() else {
+            panic!("expected Obj, got {:?}", field.get_value());
+        };
+        assert!(matches!(obj.get("op").unwrap().get_value(), Value::Chars(v) if v == "read"));
+        assert!(matches!(
+            obj.get("tenant_id").unwrap().get_value(),
+            Value::Chars(v) if v == "t-1"
+        ));
     }
 
     #[test]

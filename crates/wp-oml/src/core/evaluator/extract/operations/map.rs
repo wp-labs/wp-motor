@@ -8,6 +8,20 @@ use wp_model_core::model::{DataField, DataRecord, DataType, FieldStorage, Value}
 
 use crate::core::AsyncFieldExtractor;
 
+/// `* = read(<obj>)` 成员：把源对象的全部成员展开到当前 object。
+/// 非对象来源不展开（也不写入空值）。
+fn spread_into(obj: &mut ObjectValue, storage: &FieldStorage) {
+    if let Value::Obj(inner) = storage.as_field().get_value() {
+        for (key, field) in inner.iter() {
+            obj.insert(key.clone(), field.clone());
+        }
+    }
+}
+
+fn is_spread_target(target: &EvaluationTarget) -> bool {
+    target.name().as_deref() == Some("*")
+}
+
 #[allow(dead_code)]
 impl MapOperation {
     pub(crate) fn extract_one(
@@ -21,6 +35,12 @@ impl MapOperation {
         for sub in self.subs() {
             // Use extract_storage to preserve zero-copy for Arc variants
             let storage_opt = sub.acquirer().extract_storage(sub.target(), src, dst);
+            if is_spread_target(sub.target()) {
+                if let Some(storage) = storage_opt {
+                    spread_into(&mut obj, &storage);
+                }
+                continue;
+            }
             let sub_name = sub.target().safe_name();
 
             if let Some(mut storage) = storage_opt {
@@ -92,6 +112,12 @@ impl AsyncFieldExtractor for MapOperation {
                 .acquirer()
                 .extract_storage_async(sub.target(), src, dst)
                 .await;
+            if is_spread_target(sub.target()) {
+                if let Some(storage) = storage_opt {
+                    spread_into(&mut obj, &storage);
+                }
+                continue;
+            }
             let sub_name = sub.target().safe_name();
 
             if let Some(mut storage) = storage_opt {

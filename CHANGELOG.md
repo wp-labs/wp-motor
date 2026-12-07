@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.47.0] - 2026-12-07
+
+### Added
+
+- **OML 对象展开成员 `*`**：`object { * = read(<obj>) ; ... }` 可以把源 `obj` 字段的全部键值原样合并到当前对象，再注入 `tenant_id` 等 label。契约里未声明的动态 label 不再被静默丢弃；源对象缺失时不写任何键，非对象来源不展开。
+- **嵌套 `object` / `array` 字面量**：`object { inner = object { ... } ; }` 与 `array { object { ... } ; }` 现在按预期解析与求值。
+- 需要 `wp-lang >= 0.10`（提供 WPL 整对象捕获 `json(obj@metric, ...)`）。
+
 ## [1.46.0] - 2026-12-02
 
 ### Added

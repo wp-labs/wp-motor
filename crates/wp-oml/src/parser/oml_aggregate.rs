@@ -33,6 +33,7 @@ use winnow::combinator::{alt, cut_err, fail, peek, repeat, separated, trace};
 use winnow::error::StrContext;
 use winnow::error::StrContextValue;
 use winnow::stream::Stream;
+use winnow::token::take_while;
 use wp_model_core::model::DataType;
 use wp_primitives::Parser;
 use wp_primitives::WResult;
@@ -70,10 +71,17 @@ pub fn oml_target(data: &mut &str) -> WResult<EvaluationTarget> {
         "EvaluationTarget build failed",
     )
 }
+/// 对象成员名：普通标识符，或通配符 `*`（用于把源对象成员整体展开到当前 object）。
+pub fn take_map_member_name<'a>(input: &mut &'a str) -> WResult<&'a str> {
+    let _ = multispace0.parse_next(input)?;
+    alt((take_while(1.., '*'), take_var_name)).parse_next(input)
+}
+
 pub fn oml_target_vec_same_meta(data: &mut &str) -> WResult<Vec<EvaluationTarget>> {
     let _ = multispace0.parse_next(data)?;
     // 分隔符容忍逗号前后空白（如 `a , b`），与 take_var_name 跳过前导空白一致
-    let names: Vec<&str> = separated(1.., take_var_name, (multispace0, ",")).parse_next(data)?;
+    let names: Vec<&str> =
+        separated(1.., take_map_member_name, (multispace0, ",")).parse_next(data)?;
     let _ = multispace0.parse_next(data)?;
     //symbol_colon.parse_next(data)?;
     //let meta = tdm_meta.parse_next(data)?;
