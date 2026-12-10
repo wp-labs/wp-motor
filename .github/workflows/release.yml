@@ -108,7 +108,9 @@ jobs:
               return 0
             fi
             echo "::group::cargo publish -p $name ($ver)"
-            cargo publish -p "$name" --token "$CARGO_REGISTRY_TOKEN"
+            # token 由上面的 CARGO_REGISTRY_TOKEN 环境变量提供；
+            # `--token` 已被 cargo 标记为 deprecated。
+            cargo publish -p "$name"
             echo "::endgroup::"
             wait_for_index "$name" "$ver"
           }
