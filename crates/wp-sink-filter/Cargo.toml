@@ -1,7 +1,7 @@
 [package]
 name = "wp-sink-filter"
 description = "Sink record filter: compile and evaluate $field predicates over DataRecord"
-version = "0.1.0"
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 repository = "https://github.com/wp-labs/wp-motor"

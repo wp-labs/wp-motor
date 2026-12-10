@@ -5,6 +5,22 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.48.1] - 2026-12-10
+
+### Changed
+
+- **sink filter 文件支持整行注释**（`wp-sink-filter 0.1.1`）。`.cond` 文件里以 `#`
+  或 `//` 开头的整行（允许前导空白）与空行现在会被忽略，可以给 filter 写说明：
+
+  ```text
+  # 恢复事件单独走这个 sink
+  $__wfu_status == chars(resolved)
+  ```
+
+  只剔**整行**注释：字面量里的 `#` / `//`（如 `chars(#tag)`、`chars(http://a/b)`）
+  原样保留；行内尾注释仍不支持（`#` 可能是字面量的一部分，不猜边界）。
+  只有注释、没有表达式的文件报 `Empty`，与零字节文件一致。
+
 ## [1.48.0] - 2026-12-10
 
 ### Added

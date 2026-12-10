@@ -12,6 +12,21 @@
 //! `bool(...)`, `ip(...)`, `time(...)`. Filters are expected to reference
 //! output fields by name: `$status == chars(resolved)`.
 //!
+//! # File format
+//!
+//! A filter file holds **one expression**. Whole-line comments (`#` or `//` as
+//! the first non-whitespace characters) and blank lines are ignored, so a
+//! `.cond` file can explain itself:
+//!
+//! ```text
+//! # 恢复事件单独走这个 sink
+//! $__wfu_status == chars(resolved)
+//! ```
+//!
+//! Trailing comments on the same line are **not** supported — a `#` inside a
+//! literal (`chars(#tag)`) is legitimate, so the parser does not guess where a
+//! trailing comment would start.
+//!
 //! # Deliberate subset of WPL datatypes
 //!
 //! The literal set is intentionally limited to the types the previous
@@ -224,6 +239,29 @@ fn compare_datafield(left: &DataField, right: &DataField, op: CmpOperator) -> bo
     }
 }
 
+/// Drop whole-line comments and keep everything else byte-for-byte.
+///
+/// A line is a comment when its first non-whitespace characters are `#` or `//`.
+/// Only whole lines are removed on purpose:
+///
+/// - a `#` or `//` **inside** an expression (e.g. `chars(#tag)`) must survive,
+///   so we cannot strip from the first `#`/`//` found;
+/// - trailing comments (`$f == chars(x)  # why`) stay unsupported — the literal
+///   grammar makes a trailing `#` ambiguous. They surface as the usual
+///   `unexpected trailing input` parse error.
+fn strip_line_comments(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    for line in src.lines() {
+        let head = line.trim_start();
+        if head.starts_with('#') || head.starts_with("//") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out
+}
+
 /// A compiled sink filter.
 ///
 /// The condition is parsed once (startup / config load) and evaluated per
@@ -236,10 +274,19 @@ pub struct SinkFilter {
 impl SinkFilter {
     /// Parse a filter expression (file contents or inline text).
     ///
-    /// Trailing non-whitespace input is rejected so a typo cannot silently
+    /// Whole-line comments (`#` or `//` as the first non-whitespace characters)
+    /// and blank lines are ignored, so a `.cond` file can be self-documenting.
+    ///
+    /// Trailing non-whitespace input is still rejected so a typo cannot silently
     /// truncate the condition.
     pub fn parse(src: &str) -> Result<Self, SinkFilterError> {
-        let mut input = src;
+        let cleaned = strip_line_comments(src);
+        let mut input = cleaned.trim();
+        if input.is_empty() {
+            return Err(SinkFilterError::Parse {
+                detail: "filter expression is empty (only blank lines or comments)".to_string(),
+            });
+        }
         let expr = WarpConditionParser::exp(&mut input).map_err(|err| SinkFilterError::Parse {
             detail: err.to_string(),
         })?;
@@ -253,13 +300,16 @@ impl SinkFilter {
     }
 
     /// Load a filter from a file. Empty/missing/invalid files are errors.
+    ///
+    /// A file containing only comments is reported as [`SinkFilterError::Empty`],
+    /// same as a zero-byte file: both mean "no condition configured".
     pub fn load(path: impl AsRef<Path>) -> Result<Self, SinkFilterError> {
         let path = path.as_ref();
         let src = std::fs::read_to_string(path).map_err(|source| SinkFilterError::Io {
             path: path.to_path_buf(),
             source,
         })?;
-        if src.trim().is_empty() {
+        if strip_line_comments(&src).trim().is_empty() {
             return Err(SinkFilterError::Empty {
                 path: path.to_path_buf(),
             });
@@ -410,6 +460,72 @@ mod tests {
         // A literal pointing at a different instant must not match.
         let other = SinkFilter::parse("$ts == time(2026-12-10 09:30:01)").unwrap();
         assert!(!other.matches(&rec));
+    }
+
+    #[test]
+    fn parses_with_leading_and_inner_full_line_comments() {
+        let src = "\
+# 告警事实表：只要 firing\n\n// 与 __wfu_status 的取值对齐\n$__wfu_status == chars(firing)\n";
+        let filter = SinkFilter::parse(src).unwrap();
+        assert!(filter.matches(&record(vec![DataField::from_chars(
+            "__wfu_status",
+            "firing"
+        )])));
+        assert!(!filter.matches(&record(vec![DataField::from_chars(
+            "__wfu_status",
+            "resolved"
+        )])));
+    }
+
+    #[test]
+    fn indented_expression_line_is_parsed() {
+        // 注释剥离保留原始行内容，所以表达式行带缩进也必须能解析。
+        let filter = SinkFilter::parse("# c\n    $level == chars(critical)\n").unwrap();
+        assert!(filter.matches(&record(vec![DataField::from_chars("level", "critical")])));
+    }
+
+    #[test]
+    fn hash_inside_a_literal_survives_comment_stripping() {
+        // 只剔**整行**注释：字面量里的 `#` / `//` 不能被当成注释剥掉。
+        let filter = SinkFilter::parse("$tag == chars(#tag)").unwrap();
+        assert!(filter.matches(&record(vec![DataField::from_chars("tag", "#tag")])));
+
+        let url = SinkFilter::parse("$u == chars(http://a/b)").unwrap();
+        assert!(url.matches(&record(vec![DataField::from_chars("u", "http://a/b")])));
+    }
+
+    #[test]
+    fn trailing_comment_is_still_rejected() {
+        // 行内尾注释不支持：`#` 可能属于字面量，解析器不猜边界。
+        let err = SinkFilter::parse("$status == chars(x)  # why").unwrap_err();
+        assert!(matches!(err, SinkFilterError::Parse { .. }));
+    }
+
+    #[test]
+    fn comments_only_input_is_rejected() {
+        let err = SinkFilter::parse("# only a comment\n// and another\n").unwrap_err();
+        match err {
+            SinkFilterError::Parse { detail } => assert!(detail.contains("empty"), "{detail}"),
+            other => panic!("expected Parse error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn load_reports_comments_only_file_as_empty() {
+        let dir = std::env::temp_dir().join(format!("wp-sink-filter-cc-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("comments.cond");
+        std::fs::write(&path, "# nothing here\n// really nothing\n").unwrap();
+
+        let err = SinkFilter::load(&path).unwrap_err();
+        assert!(matches!(err, SinkFilterError::Empty { .. }), "got: {err:?}");
+
+        // 有注释也有表达式 → 正常加载。
+        std::fs::write(&path, "# ok\n$status == chars(resolved)\n").unwrap();
+        let filter = SinkFilter::load(&path).unwrap();
+        assert!(filter.matches(&record(vec![DataField::from_chars("status", "resolved")])));
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
