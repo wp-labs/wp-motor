@@ -21,3 +21,93 @@ jobs:
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # 本仓只有少数 crate 对外发布。`orion_exp` 不在其中：它有自己的仓
+  # (galaxio-labs/orion-exp) 并先行发布，这里只保留镜像源码。
+  #
+  # 发布顺序 = 依赖序，后一个 crate 的 `cargo package` 会在 crates.io 上
+  # 解析前一个的 `version` 约束，所以必须等它真的出现在 index 里。
+  publish-crate:
+    name: Publish to crates.io
+    runs-on: ubuntu-latest
+    if: ${{ startsWith(github.ref, 'refs/tags/v') }}
+    needs: create-release
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+          DRY_RUN: ${{ endsWith(github.ref, '-dryrun') }}
+        run: |
+          set -euo pipefail
+
+          # crates.io 稀疏索引的路径规则。
+          index_path() {
+            local name="$1"
+            local len=${#name}
+            if [ "$len" -eq 1 ]; then echo "1/$name"
+            elif [ "$len" -eq 2 ]; then echo "2/$name"
+            elif [ "$len" -eq 3 ]; then echo "3/${name:0:1}/$name"
+            else echo "${name:0:2}/${name:2:2}/$name"
+            fi
+          }
+
+          # 版本以各 crate 的 Cargo.toml 为准，避免 workflow 里硬编码版本号。
+          crate_version() {
+            awk -F'"' '/^version = "/{print $2; exit}' "crates/$1/Cargo.toml"
+          }
+
+          # 注意用 `grep -c` 而不是 `grep -q`：后者在匹配后提前退出会给 curl
+          # 送 SIGPIPE，`set -o pipefail` 下反把结果变成 false（同 ci.yml 的教训）。
+          published() {
+            local name="$1"
+            local ver="$2"
+            local body hits
+            body=$(curl -fsS "https://index.crates.io/$(index_path "$name")" 2>/dev/null || true)
+            hits=$(printf '%s' "$body" | grep -c "\"vers\":\"${ver}\"" || true)
+            [ "${hits:-0}" -gt 0 ]
+          }
+
+          wait_for_index() {
+            local name="$1"
+            local ver="$2"
+            for _ in $(seq 1 30); do
+              if published "$name" "$ver"; then return 0; fi
+              sleep 5
+            done
+            echo "::error::$name $ver 未在限定时间内出现在 crates.io 索引"
+            return 1
+          }
+
+          publish() {
+            local name="$1"
+            local ver
+            ver=$(crate_version "$name")
+            if [ -z "$ver" ]; then
+              echo "::error::无法从 crates/$name/Cargo.toml 读取版本号"
+              return 1
+            fi
+            if published "$name" "$ver"; then
+              echo "$name $ver 已在 crates.io 上，跳过（幂等）"
+              return 0
+            fi
+            echo "::group::cargo publish -p $name ($ver)"
+            cargo publish -p "$name" --token "$CARGO_REGISTRY_TOKEN"
+            echo "::endgroup::"
+            wait_for_index "$name" "$ver"
+          }
+
+          if [ "${DRY_RUN}" = "true" ]; then
+            cargo publish -p wp-condition --dry-run
+            # wp-sink-filter 的校验需要 wp-condition 已在 index 上，dry-run
+            # 下无法满足，所以只做到打包（仍能挡住 manifest / 文件清单问题）。
+            cargo package -p wp-sink-filter --no-verify
+            echo "dry run 结束：未上传任何 crate"
+            exit 0
+          fi
+
+          publish wp-condition
+          publish wp-sink-filter

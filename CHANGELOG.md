@@ -5,6 +5,17 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.48.0] - 2026-12-10
+
+### Added
+
+- **`wp-sink-filter`（0.1.0）**：sink 记录过滤器独立成 crate 并发布，warp-parse 与 wfusion 共用同一份语法与求值实现 —— 同一份 filter 文件在两个产品上给出相同结果，不再各写一套。支持 `$field <op> <literal>`、`&&` / `||` / 括号、`isset($field)`；字面量 `chars` / `symbol` / `int`（`digit`）/ `float` / `ip` / `bool` / `time`，其中 `time` 接受纯日期时间、RFC 3339、RFC 2822 与 CLF 形态。
+- **`wp-condition`（0.1.0）**：作为 `wp-sink-filter` 的解析基础发布到 crates.io。
+
+### Changed
+
+- `wp_config::cond::parse::WarpConditionParser` 改为对 `wp-sink-filter` 的兼容再导出，既有引用路径与行为不变。
+
 ## [1.47.0] - 2026-12-07
 
 ### Added
