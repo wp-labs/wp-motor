@@ -37,6 +37,19 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      # `wp-labs` 与 `galaxio-labs` 是两个独立组织，`orion-exp` 的 org secret
+      # 不会自动出现在本仓。缺 token 时尽早报错，而不是让 `cargo publish`
+      # 吐一个难读的 401。
+      - name: Check crates.io token
+        if: ${{ !endsWith(github.ref, '-dryrun') }}
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
+        run: |
+          if [ -z "${CARGO_REGISTRY_TOKEN}" ]; then
+            echo "::error::缺少 CRATES_IO_TOKEN secret：请在 wp-labs 组织的 Actions secrets 中配置（或配置到本仓 Settings → Secrets）,并保证其对本仓可见"
+            exit 1
+          fi
+
       - name: Publish crates in dependency order
         env:
           CARGO_REGISTRY_TOKEN: ${{ secrets.CRATES_IO_TOKEN }}
