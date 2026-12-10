@@ -1,14 +1,18 @@
 [package]
 name = "wp-condition"
+version = "0.1.0"
 edition.workspace = true
-version.workspace = true
 license.workspace = true
+description = "Generic condition parser and expression AST helpers over orion_exp"
+repository = "https://github.com/wp-labs/wp-motor"
+keywords = ["condition", "parser", "expression"]
+categories = ["parsing"]
 
 [lib]
 name = "wp_condition"
 path = "src/lib.rs"
 
 [dependencies]
-orion_exp = { path = "../orion_exp" }
+orion_exp = { path = "../orion_exp", version = "0.2.0" }
 wp_primitives = { workspace = true }
 winnow = { workspace = true }

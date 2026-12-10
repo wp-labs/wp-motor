@@ -1,0 +1,22 @@
+[package]
+name = "wp-sink-filter"
+description = "Sink record filter: compile and evaluate $field predicates over DataRecord"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository = "https://github.com/wp-labs/wp-motor"
+keywords = ["filter", "sink", "condition", "evaluator"]
+categories = ["parsing"]
+
+[lib]
+name = "wp_sink_filter"
+path = "src/lib.rs"
+
+[dependencies]
+winnow = { workspace = true }
+thiserror = { workspace = true }
+chrono = { workspace = true }
+orion_exp = { path = "../orion_exp", version = "0.2.0" }
+wp-condition = { path = "../wp-condition", version = "0.1.0" }
+wp-model-core = { workspace = true }
+wp_primitives = { workspace = true }

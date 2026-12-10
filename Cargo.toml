@@ -40,6 +40,7 @@ members = [
     "crates/orion_overload", # Common utilities and primitives
     "crates/orion_exp", # Expression evaluation
     "crates/wp-condition", # Condition parser over orion_exp
+    "crates/wp-sink-filter", # Sink record filter (shared by wp-config / wp-reactor)
 
     # --- Configuration ---
     "crates/wp-config", # Engine configuration management
@@ -54,7 +55,7 @@ members = [
 ]
 
 [workspace.package]
-version = "1.47.0" # @gxl:set(version)
+version = "1.48.0" # @gxl:set(version)
 edition = "2024"
 license = "Apache-2.0"
 

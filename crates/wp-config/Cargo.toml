@@ -30,6 +30,7 @@ wp-connector-api ={ workspace=true }
 async-trait = { workspace = true }
 wp_primitives = { workspace = true }
 wp_condition = { package = "wp-condition", path = "../wp-condition" }
+wp-sink-filter = { path = "../wp-sink-filter" }
 log = { workspace = true }
 glob = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
