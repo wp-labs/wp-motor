@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.49.1] - 2026-12-12
+
+### Fixed
+
+- **`wp-sink-filter 0.1.2`**：`Value::Time` 在 `wp-model-core 0.10.3` 起可携带时区偏移，
+  sink filter 的时间比较改为按墙钟（与此前语义一致），修复新依赖组合下的编译失败。
+
 ## [1.49.0] - 2026-12-12
 
 ### Fixed
