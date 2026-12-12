@@ -16,7 +16,7 @@ use crate::stat::StatConf;
 
 impl EngineConfig {}
 
-#[derive(Debug, Default, PartialEq, Deserialize, Serialize, Clone)]
+#[derive(Default, PartialEq, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct ProjectRemoteConf {
     #[serde(default, alias = "enable")]
@@ -25,37 +25,117 @@ pub struct ProjectRemoteConf {
     pub repo: String,
     #[serde(default)]
     pub init_version: String,
+    /// HTTP Basic Auth user name. Empty means no authentication. Prefer
+    /// `${SEC_WP_GIT_USER}` sourced from `.warp_parse/sec_key.toml`.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    /// HTTP Basic Auth password / access token. Never serialized so a config
+    /// dump cannot leak it; prefer `${SEC_WP_GIT_TOKEN}` from the protected
+    /// sec dictionary, or another `${ENV_VAR}` source.
+    #[serde(default, alias = "token", skip_serializing)]
+    pub password: String,
     #[serde(default)]
     pub models: Option<RepoGroupConf>,
     #[serde(default)]
     pub infra: Option<RepoGroupConf>,
 }
 
+impl std::fmt::Debug for ProjectRemoteConf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let repo = redact_url_userinfo(&self.repo);
+        f.debug_struct("ProjectRemoteConf")
+            .field("enabled", &self.enabled)
+            .field("repo", &repo)
+            .field("init_version", &self.init_version)
+            .field("username", &self.username)
+            .field("password", &redact_secret(&self.password))
+            .field("models", &self.models)
+            .field("infra", &self.infra)
+            .finish()
+    }
+}
+
 impl EnvEvaluable<ProjectRemoteConf> for ProjectRemoteConf {
     fn env_eval(mut self, dict: &EnvDict) -> ProjectRemoteConf {
         self.repo = self.repo.env_eval(dict);
         self.init_version = self.init_version.env_eval(dict);
+        self.username = self.username.env_eval(dict);
+        self.password = self.password.env_eval(dict);
         self.models = self.models.map(|m| m.env_eval(dict));
         self.infra = self.infra.map(|i| i.env_eval(dict));
         self
     }
 }
 
-#[derive(Debug, Default, PartialEq, Deserialize, Serialize, Clone)]
+#[derive(Default, PartialEq, Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub struct RepoGroupConf {
     #[serde(default)]
     pub repo: String,
     #[serde(default)]
     pub init_version: String,
+    /// Optional per-group credential override.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub username: String,
+    /// Optional per-group credential override. Never serialized.
+    #[serde(default, alias = "token", skip_serializing)]
+    pub password: String,
+}
+
+impl std::fmt::Debug for RepoGroupConf {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let repo = redact_url_userinfo(&self.repo);
+        f.debug_struct("RepoGroupConf")
+            .field("repo", &repo)
+            .field("init_version", &self.init_version)
+            .field("username", &self.username)
+            .field("password", &redact_secret(&self.password))
+            .finish()
+    }
 }
 
 impl EnvEvaluable<RepoGroupConf> for RepoGroupConf {
     fn env_eval(mut self, dict: &EnvDict) -> RepoGroupConf {
         self.repo = self.repo.env_eval(dict);
         self.init_version = self.init_version.env_eval(dict);
+        self.username = self.username.env_eval(dict);
+        self.password = self.password.env_eval(dict);
         self
     }
+}
+
+/// Render a secret for `Debug` output without revealing its value.
+fn redact_secret(value: &str) -> &'static str {
+    if value.is_empty() { "" } else { "<redacted>" }
+}
+
+/// Replace HTTP(S) URL user-info with `***` before it reaches `Debug` output.
+/// SSH URLs use `user@host` legitimately and are left untouched.
+fn redact_url_userinfo(url: &str) -> String {
+    let authority_start = if url
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+    {
+        8
+    } else if url
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        7
+    } else {
+        return url.to_string();
+    };
+    let rest = &url[authority_start..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    let Some(at) = authority.rfind('@') else {
+        return url.to_string();
+    };
+    format!(
+        "{}***{}",
+        &url[..authority_start],
+        &url[authority_start + at..]
+    )
 }
 
 /// Runtime state layout.
@@ -973,6 +1053,182 @@ mod tests {
             "ssh://git@github.com/acme/wp-project.git"
         );
         assert_eq!(conf.project_remote().init_version, "1.4.2");
+    }
+
+    #[test]
+    fn test_project_remote_conf_accepts_credentials() {
+        let conf: EngineConfig = toml::from_str(
+            r#"
+            [project_remote]
+            enabled = true
+            repo = "https://git.example.com/acme/wp-project.git"
+            username = "git-user"
+            password = "s3cret-token"
+
+            [project_remote.models]
+            repo = "https://git.example.com/acme/models.git"
+            username = "group-user"
+            password = "group-token"
+            "#,
+        )
+        .expect("parse config with project_remote credentials");
+        let remote = conf.project_remote();
+        assert_eq!(remote.username, "git-user");
+        assert_eq!(remote.password, "s3cret-token");
+        let models = remote.models.as_ref().expect("models group");
+        assert_eq!(models.username, "group-user");
+        assert_eq!(models.password, "group-token");
+    }
+
+    #[test]
+    fn test_project_remote_credentials_are_optional() {
+        let conf: EngineConfig = toml::from_str(
+            r#"
+            [project_remote]
+            enabled = true
+            repo = "https://git.example.com/acme/wp-project.git"
+            "#,
+        )
+        .expect("parse config without credentials");
+        let remote = conf.project_remote();
+        assert!(remote.username.is_empty());
+        assert!(remote.password.is_empty());
+
+        let body = toml::to_string(&conf).expect("serialize config");
+        assert!(!body.contains("username"), "got: {body}");
+        assert!(!body.contains("password"), "got: {body}");
+    }
+
+    #[test]
+    fn test_project_remote_password_accepts_token_alias() {
+        let conf: EngineConfig = toml::from_str(
+            r#"
+            [project_remote]
+            enabled = true
+            username = "git-user"
+            token = "gitea-access-token"
+            "#,
+        )
+        .expect("parse config with token alias");
+        assert_eq!(conf.project_remote().password, "gitea-access-token");
+    }
+
+    #[test]
+    fn test_project_remote_debug_redacts_repo_url_credentials() {
+        let conf: EngineConfig = toml::from_str(
+            r#"
+            [project_remote]
+            enabled = true
+            repo = "https://embedded-user:embedded-token@git.example.com/acme/repo.git"
+            username = "git-user"
+            password = "s3cret-token"
+            "#,
+        )
+        .expect("parse config with embedded credentials");
+        let debug = format!("{:?}", conf.project_remote());
+        assert!(
+            !debug.contains("embedded-token"),
+            "debug leaked token: {debug}"
+        );
+        assert!(
+            !debug.contains("embedded-user"),
+            "debug leaked user: {debug}"
+        );
+        assert!(
+            debug.contains("https://***@git.example.com"),
+            "got: {debug}"
+        );
+        assert!(
+            !debug.contains("s3cret-token"),
+            "debug leaked password: {debug}"
+        );
+    }
+
+    #[test]
+    fn test_project_remote_group_debug_redacts_repo_url_credentials() {
+        let conf: EngineConfig = toml::from_str(
+            r#"
+            [project_remote]
+            enabled = true
+
+            [project_remote.models]
+            repo = "https://group-user:group-token@git.example.com/models.git"
+            username = "group-user"
+            password = "group-token"
+            "#,
+        )
+        .expect("parse config with embedded group credentials");
+        let models = conf.project_remote().models.as_ref().expect("models");
+        let debug = format!("{models:?}");
+        assert!(
+            !debug.contains("group-token"),
+            "debug leaked token: {debug}"
+        );
+        assert!(
+            !debug.contains("group-user:"),
+            "debug leaked userinfo: {debug}"
+        );
+        assert!(
+            debug.contains("https://***@git.example.com"),
+            "got: {debug}"
+        );
+    }
+
+    #[test]
+    fn test_project_remote_credentials_expand_sec_dict() {
+        let conf: EngineConfig = toml::from_str(
+            r#"
+            [project_remote]
+            enabled = true
+            repo = "https://git.example.com/acme/wp-project.git"
+            username = "${SEC_WP_GIT_USER}"
+            password = "${SEC_WP_GIT_TOKEN}"
+            "#,
+        )
+        .expect("parse config with credential placeholders");
+        // `orion-sec` normalizes `wp_git_user` in sec_key.toml to this key.
+        let mut dict = EnvDict::new();
+        dict.insert("SEC_WP_GIT_USER", orion_variate::ValueType::from("ci-user"));
+        dict.insert(
+            "SEC_WP_GIT_TOKEN",
+            orion_variate::ValueType::from("ci-token"),
+        );
+        let remote = conf.env_eval(&dict).project_remote().clone();
+        assert_eq!(remote.username, "ci-user");
+        assert_eq!(remote.password, "ci-token");
+    }
+
+    #[test]
+    fn test_project_remote_password_is_redacted_from_debug_and_serialization() {
+        let conf: EngineConfig = toml::from_str(
+            r#"
+            [project_remote]
+            enabled = true
+            repo = "https://git.example.com/acme/wp-project.git"
+            username = "git-user"
+            password = "s3cret-token"
+            "#,
+        )
+        .expect("parse config with project_remote credentials");
+        let debug = format!("{:?}", conf.project_remote());
+        assert!(
+            !debug.contains("s3cret-token"),
+            "debug leaked password: {debug}"
+        );
+        assert!(
+            debug.contains("<redacted>"),
+            "debug should mark redaction: {debug}"
+        );
+
+        let body = toml::to_string(&conf).expect("serialize config");
+        assert!(
+            !body.contains("s3cret-token"),
+            "serialization leaked password: {body}"
+        );
+        assert!(
+            body.contains("username = \"git-user\""),
+            "username should be kept: {body}"
+        );
     }
 
     #[test]
