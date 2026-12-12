@@ -5,7 +5,7 @@ use std::time::Instant;
 use chrono::{Local, NaiveDateTime};
 
 use crate::traits::SliceMetrics;
-use wp_model_core::model::{DataField, DateTimeValue};
+use wp_model_core::model::DataField;
 
 thread_local! {
     static FAST_NOW_CACHE: RefCell<FastNow> = RefCell::new(FastNow::new());
@@ -29,8 +29,8 @@ fn fast_local_now() -> NaiveDateTime {
 
 #[derive(Clone, Debug)]
 pub struct TimedStat {
-    beg: DateTimeValue,
-    end: DateTimeValue,
+    beg: NaiveDateTime,
+    end: NaiveDateTime,
     last_refresh: Instant,
     initialized: bool,
 }
@@ -83,13 +83,13 @@ impl TimedStat {
             self.end = other.end;
         }
     }
-    pub fn beg_time(&self) -> DateTimeValue {
+    pub fn beg_time(&self) -> NaiveDateTime {
         self.beg
     }
     pub fn stat_end(&mut self) {
         self.end = fast_local_now();
     }
-    pub fn stat_end_at(&mut self, time: DateTimeValue) {
+    pub fn stat_end_at(&mut self, time: NaiveDateTime) {
         self.end = time;
     }
     pub fn over_reset_timed_millis(&mut self, millis: u128) -> bool {
@@ -245,7 +245,7 @@ impl Default for MeasureUnit {
 }
 
 impl MeasureUnit {
-    pub fn finalize_end(&mut self, ts: DateTimeValue) {
+    pub fn finalize_end(&mut self, ts: NaiveDateTime) {
         self.timer.stat_end_at(ts);
     }
 }

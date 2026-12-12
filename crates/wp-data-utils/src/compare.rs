@@ -15,7 +15,8 @@ pub fn compare_datafield(left: &DataField, right: &DataField, op: CmpOperator) -
     match (left.get_value(), right.get_value()) {
         (Value::Chars(v1), Value::Chars(v2)) => default_compare(v1, v2, op),
         (Value::Symbol(v1), Value::Symbol(v2)) => default_compare(v1, v2, op),
-        (Value::Time(v1), Value::Time(v2)) => default_compare(v1, v2, op),
+        // 比较历史语义按墙钟：偏移参与编码，但不改变 DSL 里时间字段的大小关系
+        (Value::Time(v1), Value::Time(v2)) => default_compare(&v1.naive(), &v2.naive(), op),
         (Value::Bool(v1), Value::Bool(v2)) => default_compare(v1, v2, op),
         (Value::Int(v1), Value::Int(v2)) => default_compare(v1, v2, op),
         // 任意精度整数：BigUint 不支持通配符（default_compare 要求 WildcardMatcher），手动比较
@@ -80,9 +81,38 @@ mod tests {
 
     #[test]
     fn test_compare_biguint_type_mismatch_is_false() {
-        // 类型不一致（BigUint vs Digit）不匹配
+        // 类型不一致（BigUInt vs Digit）不匹配
         let left = biguint_field("134744072");
         let right = Field::from_int("x", 134744072);
         assert!(!compare_datafield(&left, &right, CmpOperator::Eq));
+    }
+
+    #[test]
+    fn test_compare_time_uses_wall_clock() {
+        use chrono::{FixedOffset, NaiveDate};
+        use wp_model_core::model::DateTimeValue;
+
+        let naive = NaiveDate::from_ymd_opt(2026, 11, 27)
+            .unwrap()
+            .and_hms_opt(14, 4, 0)
+            .unwrap();
+        let east8 = Field::from_time(
+            "t",
+            DateTimeValue::with_offset(naive, FixedOffset::east_opt(8 * 3600).unwrap()),
+        );
+        let utc = Field::from_time(
+            "t",
+            DateTimeValue::with_offset(naive, FixedOffset::east_opt(0).unwrap()),
+        );
+        let earlier = Field::from_time(
+            "t",
+            DateTimeValue::from_naive(naive - chrono::TimeDelta::try_seconds(1).unwrap()),
+        );
+
+        // DSL 语义：按墙钟比较，偏移不参与（偏移属于编码，不改变时间字段的排序）
+        assert!(compare_datafield(&east8, &utc, CmpOperator::Eq));
+        assert!(!compare_datafield(&east8, &utc, CmpOperator::Ne));
+        assert!(compare_datafield(&earlier, &east8, CmpOperator::Lt));
+        assert!(compare_datafield(&east8, &earlier, CmpOperator::Gt));
     }
 }

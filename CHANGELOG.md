@@ -5,6 +5,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.49.0] - 2026-12-12
+
+### Fixed
+
+- **`Time::to_ts*` 优先使用值自带的偏移**：`time` / `time/clf` 等解析出的时间不再依赖 `zone` 参数猜测。
+  `to_ts_zone(0, ms)` 对 `+0800` 与 `+0000` 分别得到相差 8 小时的时间戳（wp-labs/warp-parse#383）；
+  `zone` 仅在值没有偏移（naive）时生效，默认仍为东 8 区。
+- `Now::time()` 带上本机真实偏移，非东八区机器上 `now() | Time::to_ts_ms` 不再偏 8 小时。
+- `wp-arrow` 导出/读取带偏移的时间时按真实瞬间转换，不再把墙钟当作 UTC。
+
+### Changed
+
+- **`Time::from_ts*` 产出的时间带上 `zone` 偏移**：`from_ts_ms(8) | to_ts_ms(0)` 仍复原原时间戳
+  （以前文档要求两次 `zone` 一致，否则会差 8 小时）。
+- `wp-stats` 的计时内部改用 `NaiveDateTime`（持续时间与日志时间戳无关）。
+- 需要 `wp-model-core >= 0.10.3`、`wp-lang >= 0.10.1`。
+
 ## [1.48.1] - 2026-12-10
 
 ### Changed

@@ -371,12 +371,12 @@ wp-core-connectors = "0.13"
 num-bigint = "0.4"
 
 # --- External: Arrow ---
-wp-arrow = "0.4"
+wp-arrow = "0.4.3"
 
 # --- External: Open API (Public Interfaces) ---
 wp-connector-api = "0.14"
 wp-parse-api = "0.13"
-wp-model-core = "0.10"
+wp-model-core = "0.10.3"
 
 # --- External: Advanced API (Enterprise Features) ---
 #wp_ctrl_api = { package = "wp-ctrl-api", git = "https://github.cjm/wp-labs/wp-advanced-api", tag = "v0.2.0" }
@@ -384,7 +384,7 @@ wp-model-core = "0.10"
 
 # --- External: Infrastructure Libraries ---
 wp-log = "0.5"
-wp-lang = "0.10"
+wp-lang = "0.10.1"
 wp-error = "0.13"
 wp-specs = "0.13"
 wp-conf-base = "0.7"

@@ -318,36 +318,48 @@ raw = read(message) | json_unescape ;
 
 ## Time Conversion Functions
 
+> **Offset comes first**: if a time parsed by `time` / `time/clf` / `time/rfc3339` carries its own
+> offset (`+0800`, `Z`, `+08:00`), `Time::to_ts*` converts with that offset and ignores the `zone`
+> argument. `zone` only applies to **naive times without an offset** (e.g. syslog), default UTC+8.
+>
+> Example: the same wall clock `2025-01-21 01:40:02` written as `+0800` and `+0000` yields
+> `1737394802000` and `1737423602000` via `to_ts_zone(0, ms)` — 8 hours apart.
+>
+> `Z`, `UTC`, `+00:00` and `-00:00` all resolve to offset 0. The only way to express an
+> unknown offset is to omit it entirely (a naive time such as syslog's).
+
 ### `Time::to_ts([zone])`
 
-Converts to a second-level timestamp.
+Converts to a second-level timestamp. `zone` only applies when the value has no offset.
 
 ```oml
-ts = read(event_time) | Time::to_ts ;       # default UTC+8
+ts = read(event_time) | Time::to_ts ;       # naive time interpreted as UTC+8
 ts_utc = read(event_time) | Time::to_ts(0) ;
 ```
 
 ### `Time::to_ts_ms([zone])`
 
-Converts to a millisecond timestamp.
+Converts to a millisecond timestamp. `zone` only applies when the value has no offset.
 
 ```oml
-ts = read(event_time) | Time::to_ts_ms ;      # default UTC+8
+ts = read(event_time) | Time::to_ts_ms ;      # naive time interpreted as UTC+8
 ts_utc = read(event_time) | Time::to_ts_ms(0) ;
 ```
 
 ### `Time::to_ts_us([zone])`
 
-Converts to a microsecond timestamp.
+Converts to a microsecond timestamp. `zone` only applies when the value has no offset.
 
 ```oml
-ts = read(event_time) | Time::to_ts_us ;      # default UTC+8
+ts = read(event_time) | Time::to_ts_us ;      # naive time interpreted as UTC+8
 ts_utc = read(event_time) | Time::to_ts_us(0) ;
 ```
 
 ### `Time::to_ts_zone(zone, unit)`
 
-Converts to a timestamp using the specified timezone offset and unit. Equivalent to `Time::to_ts(zone)` / `Time::to_ts_ms(zone)` / `Time::to_ts_us(zone)`.
+Converts to a timestamp using the specified offset and unit. Equivalent to `Time::to_ts(zone)` / `Time::to_ts_ms(zone)` / `Time::to_ts_us(zone)`, and likewise only applies to values without an offset.
+
+`zone` is an integral hour offset (`8` = `+08:00`, `0` = `UTC`, `-5` = `-05:00`), not an IANA timezone name.
 
 Current supported units:
 

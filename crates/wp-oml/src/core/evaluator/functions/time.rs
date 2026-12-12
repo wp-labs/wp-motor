@@ -14,7 +14,8 @@ impl NowTime {
     ) -> Option<DataField> {
         let now = Local::now();
         let name = target.name().clone().unwrap_or("_".to_string());
-        Some(DataField::from_time(name, now.naive_local()))
+        // 带上本机真实偏移，避免 to_ts_* 再按默认 zone 猜一次
+        Some(DataField::from_time(name, now.fixed_offset()))
     }
 
     pub(crate) fn extract_storage(
@@ -353,5 +354,35 @@ mod tests {
 
         assert!(target.field("X3").is_some());
         println!("{}", target);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_now_time_converts_to_current_instant() {
+        use wp_model_core::model::Value;
+
+        let cache = &mut FieldQueryCache::default();
+        let data = vec![FieldStorage::from_owned(DataField::from_chars(
+            "A1", "hello1",
+        ))];
+        let src = DataRecord::from(data);
+
+        let mut conf = r#"
+        name : test
+        ---
+        t  =  Now::time() ;
+        ts =  pipe read(t) | Time::to_ts_ms ;
+         "#;
+        let model = oml_parse_raw(&mut conf).await.assert("oml_conf");
+        let target = model.transform_async(src, cache).await;
+
+        let Value::Int(ts) = target.field("ts").expect("ts").get_value() else {
+            panic!("ts should be int")
+        };
+        // now() 带本机偏移，to_ts_ms 应复原当前瞬间；若仍按默认东 8 区猜，UTC 机器上会差 8 小时
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        assert!(
+            (now_ms - *ts).abs() < 60_000,
+            "now() -> to_ts_ms 应接近当前时刻: {ts} vs {now_ms}"
+        );
     }
 }

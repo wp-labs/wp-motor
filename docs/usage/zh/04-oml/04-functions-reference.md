@@ -348,36 +348,48 @@ raw = read(message) | json_unescape ;
 
 ## 时间转换类
 
+> **偏移优先**：`time` / `time/clf` / `time/rfc3339` 等解析出的时间如果自带偏移
+> （`+0800`、`Z`、`+08:00`），`Time::to_ts*` 直接按该偏移换算，`zone` 参数被忽略。
+> `zone` 只用于**没有偏移的 naive 时间**（syslog 之类），默认东 8 区。
+>
+> 例：同一墙钟 `2025-01-21 01:40:02`，原文 `+0800` 与 `+0000` 经 `to_ts_zone(0, ms)`
+> 分别得到 `1737394802000` 与 `1737423602000`，相差 8 小时。
+>
+> `Z`、`UTC`、`+00:00`、`-00:00` 一律落成偏移 0；表达「偏移未知」只有一种方式——
+> 原文里根本没有偏移（如 syslog 的 naive 时间）。
+
 ### `Time::to_ts([zone])`
 
-转为秒级时间戳。
+转为秒级时间戳。`zone` 仅在该时间没有偏移时生效。
 
 ```oml
-ts = read(event_time) | Time::to_ts ;       # 默认东8区
+ts = read(event_time) | Time::to_ts ;       # naive 时间按东 8 区解释
 ts_utc = read(event_time) | Time::to_ts(0) ;
 ```
 
 ### `Time::to_ts_ms([zone])`
 
-转为毫秒级时间戳。
+转为毫秒级时间戳。`zone` 仅在该时间没有偏移时生效。
 
 ```oml
-ts = read(event_time) | Time::to_ts_ms ;      # 默认东8区
+ts = read(event_time) | Time::to_ts_ms ;      # naive 时间按东 8 区解释
 ts_utc = read(event_time) | Time::to_ts_ms(0) ;
 ```
 
 ### `Time::to_ts_us([zone])`
 
-转为微秒级时间戳。
+转为微秒级时间戳。`zone` 仅在该时间没有偏移时生效。
 
 ```oml
-ts = read(event_time) | Time::to_ts_us ;      # 默认东8区
+ts = read(event_time) | Time::to_ts_us ;      # naive 时间按东 8 区解释
 ts_utc = read(event_time) | Time::to_ts_us(0) ;
 ```
 
 ### `Time::to_ts_zone(zone, unit)`
 
-按指定时区和单位转换时间戳。与 `Time::to_ts(zone)` / `Time::to_ts_ms(zone)` / `Time::to_ts_us(zone)` 等价。
+按指定偏移和单位转换时间戳。与 `Time::to_ts(zone)` / `Time::to_ts_ms(zone)` / `Time::to_ts_us(zone)` 等价，同样只对没有偏移的时间生效。
+
+`zone` 是整点偏移（`8` = `+08:00`，`0` = `UTC`，`-5` = `-05:00`），不是 IANA 时区名。
 
 `unit` 当前支持：
 
@@ -393,7 +405,8 @@ local_s = read(event_time) | Time::to_ts_zone(8, s) ;
 
 ### `Time::from_ts([zone])`
 
-秒级时间戳还原为时间。`Time::to_ts` 的逆操作。
+秒级时间戳还原为时间。`Time::to_ts` 的逆操作。还原出的时间会带上 `zone` 偏移，
+因此后续 `Time::to_ts*` 不再需要重复给 `zone`。
 
 ```oml
 t = read(ts) | Time::from_ts ;       # 默认东8区
@@ -402,7 +415,7 @@ t_utc = read(ts) | Time::from_ts(0) ;
 
 ### `Time::from_ts_ms([zone])`
 
-毫秒级时间戳还原为时间。`Time::to_ts_ms` 的逆操作。
+毫秒级时间戳还原为时间。`Time::to_ts_ms` 的逆操作。还原出的时间会带上 `zone` 偏移。
 
 ```oml
 t = read(ts_ms) | Time::from_ts_ms ;      # 默认东8区
@@ -411,7 +424,7 @@ t_utc = read(ts_ms) | Time::from_ts_ms(0) ;
 
 ### `Time::from_ts_us([zone])`
 
-微秒级时间戳还原为时间。`Time::to_ts_us` 的逆操作。
+微秒级时间戳还原为时间。`Time::to_ts_us` 的逆操作。还原出的时间会带上 `zone` 偏移。
 
 ```oml
 t = read(ts_us) | Time::from_ts_us ;      # 默认东8区

@@ -4,8 +4,8 @@ use crate::language::{
     PIPE_TIME_TO_TS_MS, PIPE_TIME_TO_TS_US, PIPE_TIME_TO_TS_ZONE, TimeFromTs, TimeFromTsMs,
     TimeFromTsUs, TimeStampUnit, TimeToTs, TimeToTsMs, TimeToTsUs, TimeToTsZone,
 };
-use chrono::{DateTime, FixedOffset, Utc};
-use wp_model_core::model::{DataField, Value};
+use chrono::{DateTime, FixedOffset, TimeZone, Utc};
+use wp_model_core::model::{DataField, DateTimeValue, Value};
 
 /// 秒/时换算
 const SECS_PER_HOUR: i32 = 3600;
@@ -25,7 +25,10 @@ fn zone_offset(zone_hours: i32, fun: &str) -> Option<FixedOffset> {
     }
 }
 
-/// 时间 → 时间戳。输入非 time 或 zone 无效时返回 `None`（调用方透传）
+/// 时间 → 时间戳。输入非 time 或 zone 无效时返回 `None`（调用方透传）。
+///
+/// 偏移优先级：数据自带的 offset > 调用方给的 zone（默认东 8 区）。
+/// 只有 naive 值（来源未声明偏移）才会用 zone 参数解释。
 fn time_to_ts_value(
     in_val: &DataField,
     zone: Option<i32>,
@@ -35,8 +38,11 @@ fn time_to_ts_value(
     let Value::Time(x) = in_val.get_value() else {
         return None;
     };
-    let tz = zone_offset(zone.unwrap_or(8), fun)?;
-    let local = x.and_local_timezone(tz).single()?;
+    let tz = match x.offset() {
+        Some(offset) => offset,
+        None => zone_offset(zone.unwrap_or(8), fun)?,
+    };
+    let local = tz.from_local_datetime(&x.naive()).single()?;
     Some(DataField::from_int(
         in_val.get_name().to_string(),
         conv(&local),
@@ -62,7 +68,11 @@ fn ts_to_time_value(
     };
     let tz = zone_offset(zone.unwrap_or(8), fun)?;
     let local = dt.with_timezone(&tz).naive_local();
-    Some(DataField::from_time(in_val.get_name().to_string(), local))
+    // 时间戳本身就是一个确定的瞬间，还原出的墙钟自带该偏移
+    Some(DataField::from_time(
+        in_val.get_name().to_string(),
+        DateTimeValue::with_offset(local, tz),
+    ))
 }
 
 /// `Time::to_ts([zone])`：时间 → 秒时间戳（zone 默认东8区）
@@ -132,6 +142,13 @@ mod tests {
     use wp_knowledge::cache::FieldQueryCache;
     use wp_model_core::model::{DataField, DataRecord, FieldStorage};
 
+    fn time_value(naive: chrono::NaiveDateTime, zone_hours: i32) -> wp_model_core::model::Value {
+        wp_model_core::model::Value::Time(wp_model_core::model::DateTimeValue::with_offset(
+            naive,
+            chrono::FixedOffset::east_opt(zone_hours * 3600).unwrap(),
+        ))
+    }
+
     #[tokio::test(flavor = "current_thread")]
     async fn test_pipe_time() {
         let cache = &mut FieldQueryCache::default();
@@ -181,7 +198,7 @@ mod tests {
             .unwrap()
             .naive_utc();
         let out = target.field("X").expect("X field").as_field();
-        assert_eq!(out.get_value(), &wp_model_core::model::Value::Time(expect));
+        assert_eq!(out.get_value(), &time_value(expect, 0));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -203,7 +220,7 @@ mod tests {
             .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
             .naive_local();
         let out = target.field("X").expect("X field").as_field();
-        assert_eq!(out.get_value(), &wp_model_core::model::Value::Time(expect));
+        assert_eq!(out.get_value(), &time_value(expect, 8));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -288,7 +305,7 @@ mod tests {
             .with_timezone(&chrono::FixedOffset::east_opt(8 * 3600).unwrap())
             .naive_local();
         let out = target.field("X").expect("X field").as_field();
-        assert_eq!(out.get_value(), &wp_model_core::model::Value::Time(expect));
+        assert_eq!(out.get_value(), &time_value(expect, 8));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -310,7 +327,7 @@ mod tests {
             .with_timezone(&chrono::FixedOffset::east_opt(-5 * 3600).unwrap())
             .naive_local();
         let out = target.field("X").expect("X field").as_field();
-        assert_eq!(out.get_value(), &wp_model_core::model::Value::Time(expect));
+        assert_eq!(out.get_value(), &time_value(expect, -5));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -421,7 +438,7 @@ mod tests {
             .unwrap()
             .naive_utc();
         let out = target.field("X").expect("X field").as_field();
-        assert_eq!(out.get_value(), &wp_model_core::model::Value::Time(expect));
+        assert_eq!(out.get_value(), &time_value(expect, 0));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -445,7 +462,7 @@ mod tests {
             .unwrap()
             .naive_utc();
         let out = target.field("X").expect("X field").as_field();
-        assert_eq!(out.get_value(), &wp_model_core::model::Value::Time(expect));
+        assert_eq!(out.get_value(), &time_value(expect, 0));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -619,7 +636,7 @@ mod tests {
             .unwrap()
             .naive_utc();
         let out = target.field("X").expect("X field").as_field();
-        assert_eq!(out.get_value(), &wp_model_core::model::Value::Time(expect));
+        assert_eq!(out.get_value(), &time_value(expect, 0));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -640,7 +657,7 @@ mod tests {
             .unwrap()
             .naive_utc();
         let out = target.field("X").expect("X field").as_field();
-        assert_eq!(out.get_value(), &wp_model_core::model::Value::Time(expect));
+        assert_eq!(out.get_value(), &time_value(expect, 0));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -663,7 +680,7 @@ mod tests {
             .unwrap()
             .naive_utc();
         let out = target.field("X").expect("X field").as_field();
-        assert_eq!(out.get_value(), &wp_model_core::model::Value::Time(expect));
+        assert_eq!(out.get_value(), &time_value(expect, 0));
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -688,9 +705,10 @@ mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn test_time_ts_cross_zone_not_inverse() {
+    async fn test_time_ts_cross_zone_stays_inverse() {
         let cache = &mut FieldQueryCache::default();
-        // 文档「互逆需使用相同 zone」：from_ts_ms(8) 后接 to_ts_ms(0) 得原值 + 8h
+        // from_ts_ms(8) 产出的值自带 +08:00 偏移，再 to_ts_ms(0) 仍复原原时间戳
+        // （偏移属于数据，不再被 zone 参数覆盖）
         let data = vec![FieldStorage::from_owned(DataField::from_int(
             "ts_ms",
             1739000000000,
@@ -705,8 +723,107 @@ mod tests {
          "#;
         let model = oml_parse_raw(&mut conf).await.assert();
         let target = model.transform_async(src, cache).await;
-        // 东8墙钟再按 UTC 解释 → 原值 + 8h = 1739028800000
-        let expect = DataField::from_int("Y".to_string(), 1739028800000);
+        let expect = DataField::from_int("Y".to_string(), 1739000000000);
         assert_eq!(target.field("Y").map(|s| s.as_field()), Some(&expect));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_time_from_ts_zone_is_recorded() {
+        let cache = &mut FieldQueryCache::default();
+        // from_ts_ms(-5) 的墙钟带 -05:00，to_ts_ms 不再需要调用方重复给 zone
+        let data = vec![FieldStorage::from_owned(DataField::from_int(
+            "ts_ms",
+            1739000000000,
+        ))];
+        let src = DataRecord::from(data);
+
+        let mut conf = r#"
+        name : test
+        ---
+        X  =  pipe read(ts_ms) | Time::from_ts_ms(-5) ;
+        Y  =  pipe read(X) | Time::to_ts_ms ;
+         "#;
+        let model = oml_parse_raw(&mut conf).await.assert();
+        let target = model.transform_async(src, cache).await;
+        let expect = DataField::from_int("Y".to_string(), 1739000000000);
+        assert_eq!(target.field("Y").map(|s| s.as_field()), Some(&expect));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_to_ts_prefers_data_offset_issue_383() {
+        use chrono::{FixedOffset, NaiveDate};
+        use wp_model_core::model::{DateTimeValue, Value};
+
+        // issue #383：同一墙钟、两种合法偏移，经 time/clf 解析后必须得到相差 8 小时的时间戳
+        let cache = &mut FieldQueryCache::default();
+        let mut conf = r#"
+        name : test
+        ---
+        occur_time = pipe read(log_time) | Time::to_ts_zone(0, ms) ;
+         "#;
+        let model = oml_parse_raw(&mut conf).await.assert();
+
+        let naive = NaiveDate::from_ymd_opt(2025, 1, 21)
+            .unwrap()
+            .and_hms_opt(1, 40, 2)
+            .unwrap();
+
+        let east8 = DataRecord::from(vec![FieldStorage::from_owned(DataField::from_time(
+            "log_time",
+            DateTimeValue::with_offset(naive, FixedOffset::east_opt(8 * 3600).unwrap()),
+        ))]);
+        let utc = DataRecord::from(vec![FieldStorage::from_owned(DataField::from_time(
+            "log_time",
+            DateTimeValue::with_offset(naive, FixedOffset::east_opt(0).unwrap()),
+        ))]);
+
+        let east8_out = model.transform_async(east8, cache).await;
+        let utc_out = model.transform_async(utc, cache).await;
+
+        let ts_of = |record: &DataRecord| -> i64 {
+            match record.field("occur_time").expect("occur_time").get_value() {
+                Value::Int(ts) => *ts,
+                other => panic!("occur_time should be int, got {other:?}"),
+            }
+        };
+
+        assert_eq!(ts_of(&east8_out), 1_737_394_802_000);
+        assert_eq!(ts_of(&utc_out), 1_737_423_602_000);
+        assert_eq!(ts_of(&utc_out) - ts_of(&east8_out), 8 * 3600 * 1000);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn test_offset_wins_over_any_zone_and_unit() {
+        use chrono::{FixedOffset, NaiveDate};
+        use wp_model_core::model::{DateTimeValue, Value};
+
+        let cache = &mut FieldQueryCache::default();
+        let mut conf = r#"
+        name : test
+        ---
+        secs_zone8 = pipe read(log_time) | Time::to_ts_zone(8, s) ;
+        secs_default = pipe read(log_time) | Time::to_ts ;
+        ms_zone_minus5 = pipe read(log_time) | Time::to_ts_ms(-5) ;
+         "#;
+        let model = oml_parse_raw(&mut conf).await.assert();
+
+        let naive = NaiveDate::from_ymd_opt(2026, 11, 27)
+            .unwrap()
+            .and_hms_opt(14, 4, 0)
+            .unwrap();
+        let src = DataRecord::from(vec![FieldStorage::from_owned(DataField::from_time(
+            "log_time",
+            DateTimeValue::with_offset(naive, FixedOffset::east_opt(8 * 3600).unwrap()),
+        ))]);
+        let out = model.transform_async(src, cache).await;
+
+        let int_of = |name: &str| match out.field(name).expect(name).get_value() {
+            Value::Int(v) => *v,
+            other => panic!("{name} should be int, got {other:?}"),
+        };
+        // 14:04+08:00 == 06:04Z，三种写法必须落在同一瞬间
+        assert_eq!(int_of("secs_zone8"), 1_795_759_440);
+        assert_eq!(int_of("secs_default"), 1_795_759_440);
+        assert_eq!(int_of("ms_zone_minus5"), 1_795_759_440_000);
     }
 }

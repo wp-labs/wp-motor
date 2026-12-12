@@ -250,7 +250,7 @@ pipe_fun_simple   = "base64_encode"
 - `pipe` 关键字可以省略
 - 无前缀管道的起点仍然必须是 `read(...)`、`take(...)` 或 `@field`
 - 当前实现中没有 `sxf_get(...)`、`str_unescape`
-- 六个时间戳函数（`to_ts`/`to_ts_ms`/`to_ts_us`/`from_ts`/`from_ts_ms`/`from_ts_us`）的 `zone` 参数可选，默认东8区（正东负西，0 = UTC）；`|zone| > 23` 或超 i32 范围在解析期报错
+- 六个时间戳函数（`to_ts`/`to_ts_ms`/`to_ts_us`/`from_ts`/`from_ts_ms`/`from_ts_us`）的 `zone` 参数可选，默认东8区（正东负西，0 = UTC）；`|zone| > 23` 或超 i32 范围在解析期报错。值自带偏移（`+0800`、`Z`、`+08:00`）时以偏移为准，`zone` 仅解释没有偏移的 naive 时间
 
 **示例**
 
