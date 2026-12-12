@@ -207,7 +207,8 @@ fn compare_datafield(left: &DataField, right: &DataField, op: CmpOperator) -> bo
     match (left.get_value(), right.get_value()) {
         (Value::Chars(v1), Value::Chars(v2)) => default_compare(v1, v2, op),
         (Value::Symbol(v1), Value::Symbol(v2)) => default_compare(v1, v2, op),
-        (Value::Time(v1), Value::Time(v2)) => default_compare(v1, v2, op),
+        // Compare by wall clock, matching the long-standing DSL semantics.
+        (Value::Time(v1), Value::Time(v2)) => default_compare(&v1.naive(), &v2.naive(), op),
         (Value::Bool(v1), Value::Bool(v2)) => default_compare(v1, v2, op),
         (Value::Int(v1), Value::Int(v2)) => default_compare(v1, v2, op),
         // BigUint does not implement WildcardMatcher: compare manually.
