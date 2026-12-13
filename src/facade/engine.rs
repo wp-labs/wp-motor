@@ -27,6 +27,7 @@ use wp_stat::{StatRequires, StatStage};
 use crate::core::parser::global_tags::GlobalTags;
 use crate::facade::args::ParseArgs;
 use crate::facade::args::resolve_run_work_root;
+use crate::facade::error_detail;
 use crate::facade::runtime_ctrl::{
     CommandType, RuntimeCommandReq, RuntimeCommandResp, RuntimeCommandResult, RuntimeControlHandle,
     default_runtime_command_bus,
@@ -342,10 +343,10 @@ impl WpApp {
                     warn_ctrl!(
                         "runtime reload P0 failed request_id={} error={}",
                         request_id,
-                        err
+                        error_detail(&err)
                     );
                     RuntimeCommandResult::ReloadFailed {
-                        reason: err.to_string(),
+                        reason: error_detail(&err),
                     }
                 }
             },

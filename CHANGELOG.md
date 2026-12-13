@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.49.2] - 2026-12-12
+
+### Fixed
+
+- **运行期规则 reload 失败也带出底层错误**：`ReloadFailed.reason` 与对应日志改用
+  `error_detail`（追加 `source_chain()`），与 admin 面一致，磁盘满/权限错误不再只剩一句
+  `reload failed`。新增 `facade::error_detail` 供应用端复用。
+
 ## [1.49.1] - 2026-12-12
 
 ### Fixed

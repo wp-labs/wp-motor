@@ -9,6 +9,7 @@ pub mod config;
 pub mod diagnostics;
 pub mod engine;
 pub mod enrich;
+pub mod error;
 pub mod generator;
 pub mod kit;
 pub mod rescue;
@@ -20,6 +21,7 @@ pub mod usecases;
 pub use crate::core::parser::global_tags::{GLOBAL_TAGS_ENV, GlobalTags};
 pub use check::{CheckIssue, CheckKind, CheckReport, CheckSeverity, run_check};
 pub use engine::WpApp;
+pub use error::error_detail;
 pub use rescue::WpRescueApp;
 pub use runtime_ctrl::{
     RuntimeCommandResp, RuntimeCommandResult, RuntimeCommandSendError, RuntimeCommandSender,
