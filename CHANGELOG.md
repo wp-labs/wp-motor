@@ -11,6 +11,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **自监控改为指标记录**：monitor 窗口增量改为 `__name__` / `values` / `ts` / `instance` 记录并发送到全部 monitor 出口。Pick 指标保留 `wp_access_ip`，并新增 `source_name`。停机时发送尚未汇总的尾窗。
 - **统计维度字段更名**：`wp_source_type`、`wp_package_name`、`wp_rule_name`、`wp_sink_group`、`wp_sink_name` 分别改为 `source_type`、`package_name`、`rule_name`、`sink_group`、`sink_name`。source 注入、统计采集和 monitor 指标共用这套名字。
+- **monitor 指标跳过 sink group 入口统计**：`demo@recv` 这类 `@recv` target 仍出现在终端统计表，但不再导出为 `wparse_send_to_sink`。
+- **picker 空闲窗口不再补 unit 统计行**：无新数据时不再写入只有 source key、缺少 `source_type` 的零值 pick 行。
 
 ## [1.49.2] - 2026-12-12
 
