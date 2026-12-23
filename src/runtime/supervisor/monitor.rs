@@ -792,6 +792,21 @@ log    : chars = read(log) | mask_text(pii) ;
         assert!(rx.try_recv().is_err());
     }
 
+    fn sample_sink_stat() -> wp_stat::StatReport {
+        let req = StatReq {
+            stage: StatStage::Sink,
+            name: "sink_stat".into(),
+            target: StatTarget::All,
+            collect: vec!["sink_group".into(), "sink_name".into()],
+            max: 8,
+        };
+        let mut collector = wp_stat::StatCollector::new("demo/json".into(), req);
+        let mut dim = wp_stat::DataDim::from("demo");
+        dim.push(Some("json".into()));
+        collector.record_task_n("demo/json", dim, 1);
+        collector.collect_stat()
+    }
+
     #[tokio::test]
     async fn monitor_sink_handle_can_be_replaced() {
         let (old_tx, mut old_rx) = mpsc::channel(4);
@@ -805,9 +820,9 @@ log    : chars = read(log) | mask_text(pii) ;
             monitor
                 .stat_proc(vec![StatReq {
                     stage: wp_stat::StatStage::Sink,
-                    name: "monitor-test".to_string(),
+                    name: "sink_stat".to_string(),
                     target: StatTarget::All,
-                    collect: Vec::new(),
+                    collect: vec!["sink_group".into(), "sink_name".into()],
                     max: 8,
                 }])
                 .await
@@ -815,14 +830,7 @@ log    : chars = read(log) | mask_text(pii) ;
         });
 
         mon_send
-            .try_send(wp_stat::ReportVariant::Stat({
-                let mut collector = wp_stat::StatCollector::new(
-                    "monitor/test".to_string(),
-                    StatReq::simple_test(StatTarget::All, Vec::new(), 4),
-                );
-                collector.record_task("monitor/test", ());
-                collector.collect_stat()
-            }))
+            .try_send(wp_stat::ReportVariant::Stat(sample_sink_stat()))
             .expect("send first stat");
 
         let first = tokio::time::timeout(Duration::from_secs(2), old_rx.recv())
@@ -837,14 +845,7 @@ log    : chars = read(log) | mask_text(pii) ;
         sink.replace(Some(SinkTerminal::Channel(new_tx)));
 
         mon_send
-            .try_send(wp_stat::ReportVariant::Stat({
-                let mut collector = wp_stat::StatCollector::new(
-                    "monitor/test".to_string(),
-                    StatReq::simple_test(StatTarget::All, Vec::new(), 4),
-                );
-                collector.record_task("monitor/test", ());
-                collector.collect_stat()
-            }))
+            .try_send(wp_stat::ReportVariant::Stat(sample_sink_stat()))
             .expect("send second stat");
 
         let second = tokio::time::timeout(Duration::from_secs(2), new_rx.recv())
