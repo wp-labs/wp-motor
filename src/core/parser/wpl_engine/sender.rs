@@ -337,9 +337,11 @@ mod tests {
             Some(Value::Chars(v)) if v == "hello miss"
         ));
         assert!(record.get_value("error").is_none());
-        assert!(!record
-            .items
-            .iter()
-            .any(|f| f.get_value().to_string().contains("target wpl")));
+        assert!(
+            !record
+                .items
+                .iter()
+                .any(|f| f.get_value().to_string().contains("target wpl"))
+        );
     }
 }

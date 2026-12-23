@@ -1283,8 +1283,8 @@ fn ingress_stat_records_group_recv_batch() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn direct_batch_applies_per_sink_pre_tags() {
-    use async_trait::async_trait;
     use crate::sinks::SinkPackage;
+    use async_trait::async_trait;
     use std::sync::Mutex;
     use wp_connector_api::{AsyncCtrl, AsyncRawDataSink, AsyncRecordSink, SinkResult};
     use wp_model_core::model::DataField;
