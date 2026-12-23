@@ -14,8 +14,27 @@ use std::sync::Arc;
 use tokio::time::sleep;
 use wp_connector_api::{SinkError, SourceEvent};
 use wp_error::error_handling::{ErrorHandlingStrategy, sys_robust_mode};
+use wp_model_core::model::{DataField, DataRecord};
 use wp_model_core::raw::RawData;
 use wpl::{PkgID, WparseError, WparseReason, WparseResult};
+
+/// Build the structured miss record: time / src_key / raw (no error detail).
+fn build_miss_record(event: &SourceEvent, fail_info: &ParseFailInfo) -> DataRecord {
+    let raw_str = match &event.payload {
+        RawData::String(s) => s.clone(),
+        RawData::Bytes(b) => String::from_utf8_lossy(b).to_string(),
+        RawData::ArcBytes(b) => String::from_utf8_lossy(b).to_string(),
+    };
+
+    let mut record = DataRecord::default();
+    record.append(DataField::from_chars(
+        "time",
+        fail_info.timestamp.format("%Y-%m-%d %H:%M:%S").to_string(),
+    ));
+    record.append(DataField::from_chars("src_key", event.src_key.as_str()));
+    record.append(DataField::from_chars("raw", raw_str));
+    record
+}
 
 /// Pick one replica per distinct sink group.
 ///
@@ -62,13 +81,10 @@ impl WplEngine {
         missed_packets: Vec<(SourceEvent, ParseFailInfo)>,
     ) -> WparseResult<()> {
         for (event, fail_info) in missed_packets {
-            let err_msg = fail_info.format_error();
-
-            info_data!("parse error:{}", err_msg);
+            info_data!("parse error:{}", fail_info);
             warn_edata!(event.event_id, "event src_key:{}", event.src_key,);
 
-            // 直接发送 SourceEvent
-            self.send_miss_event_async(&event, err_msg).await?;
+            self.send_miss_event_async(&event, &fail_info).await?;
         }
 
         Ok(())
@@ -183,45 +199,43 @@ impl WplEngine {
         }
     }
 
-    /// 发送失败的 SourceEvent
+    /// 发送失败的 SourceEvent（结构化字段；错误详情仅留在日志）
     async fn send_miss_event_async(
         &self,
         event: &SourceEvent,
-        err_msg: String,
+        fail_info: &ParseFailInfo,
     ) -> WparseResult<()> {
-        // 将 payload 转换为字符串用于显示
-        let raw_str = match &event.payload {
-            RawData::String(s) => s.clone(),
-            RawData::Bytes(b) => String::from_utf8_lossy(b).to_string(),
-            RawData::ArcBytes(b) => String::from_utf8_lossy(b).to_string(),
-        };
-
-        // 如果是字节数据，需要编码
-        /*
-        let display_str = match &event.payload {
-            RawData::Bytes(_) => general_purpose::STANDARD.encode(raw_str.as_bytes()),
-            _ => raw_str,
-        };
-        */
-
-        let raw_data = format!(
-            "src_key: {}  | data:\n{}\n{}\n\n",
-            event.src_key, raw_str, err_msg
+        let record = build_miss_record(event, fail_info);
+        let pending = SinkDataEnum::Rec(
+            crate::sinks::ProcMeta::WplName("miss".to_string()),
+            Arc::new(record),
         );
-        self.forward_raw_to_infra(|| self.miss(), event.event_id, raw_data)
+        self.forward_data_to_infra(|| self.miss(), event.event_id, pending)
             .await
     }
 
     async fn forward_raw_to_infra<F>(
         &self,
         fetch_agent: F,
-        mut pkg_id: PkgID,
+        pkg_id: PkgID,
         raw: String,
     ) -> WparseResult<()>
     where
         F: Fn() -> SinkGroupAgent,
     {
-        let mut pending = SinkDataEnum::from(raw);
+        self.forward_data_to_infra(fetch_agent, pkg_id, SinkDataEnum::from(raw))
+            .await
+    }
+
+    async fn forward_data_to_infra<F>(
+        &self,
+        fetch_agent: F,
+        mut pkg_id: PkgID,
+        mut pending: SinkDataEnum,
+    ) -> WparseResult<()>
+    where
+        F: Fn() -> SinkGroupAgent,
+    {
         loop {
             let status = match pending {
                 SinkDataEnum::Raw(body) => {
@@ -288,5 +302,44 @@ mod tests {
     #[test]
     fn dispatch_targets_handles_empty_output() {
         assert!(dispatch_targets(&[], 0).is_empty());
+    }
+
+    #[test]
+    fn build_miss_record_keeps_fixed_fields_without_error_detail() {
+        use chrono::{TimeZone, Utc};
+        use wp_connector_api::Tags;
+        use wp_model_core::model::Value;
+
+        let event = SourceEvent::new(
+            7,
+            "gen_file",
+            RawData::String("hello miss".to_string()),
+            Arc::new(Tags::new()),
+        );
+        let mut fail = ParseFailInfo::new(
+            "wpl".to_string(),
+            WparseError::from(WparseReason::Uvs(UnifiedReason::system_error())),
+            1,
+        );
+        fail.timestamp = Utc.with_ymd_and_hms(2026, 12, 15, 3, 31, 7).unwrap();
+
+        let record = build_miss_record(&event, &fail);
+        assert!(matches!(
+            record.get_value("time"),
+            Some(Value::Chars(v)) if v == "2026-12-15 03:31:07"
+        ));
+        assert!(matches!(
+            record.get_value("src_key"),
+            Some(Value::Chars(v)) if v == "gen_file"
+        ));
+        assert!(matches!(
+            record.get_value("raw"),
+            Some(Value::Chars(v)) if v == "hello miss"
+        ));
+        assert!(record.get_value("error").is_none());
+        assert!(!record
+            .items
+            .iter()
+            .any(|f| f.get_value().to_string().contains("target wpl")));
     }
 }

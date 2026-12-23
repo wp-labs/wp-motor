@@ -317,7 +317,7 @@ impl SinkDispatcher {
 
     /// 全局 tag 优先级最高：仅当 sink tags 与全局键冲突时，在追加后
     /// 再 replace 一次（避免无冲突场景下多余扫描与字段顺序变化）。
-    fn resolve_tag_conflicts(&self, record: &mut DataRecord, pre_tags: &[DataField]) {
+    pub(crate) fn resolve_tag_conflicts(&self, record: &mut DataRecord, pre_tags: &[DataField]) {
         let Some(global_tags) = self.global_tags.as_ref() else {
             return;
         };
@@ -329,7 +329,7 @@ impl SinkDispatcher {
         }
     }
 
-    fn append_pre_tags(record: &mut DataRecord, tags: &[DataField]) {
+    pub(crate) fn append_pre_tags(record: &mut DataRecord, tags: &[DataField]) {
         if tags.is_empty() {
             return;
         }

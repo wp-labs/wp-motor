@@ -5,7 +5,7 @@ use crate::core::parser::global_tags::apply_global_tags;
 use crate::sinks::{ASinkSender, ProcMeta, SinkDataEnum, SinkPackage, SinkRecUnit};
 use crate::stat::MonSend;
 use wp_connector_api::SinkResult;
-use wp_model_core::model::DataRecord;
+use wp_model_core::model::{DataField, DataRecord};
 use wpl::PkgID;
 
 impl SinkDispatcher {
@@ -158,7 +158,10 @@ impl SinkDispatcher {
 
                 if this == target_idx {
                     let key = format!("{}_{}", name, this);
-                    per_sink_units.entry(key).or_default().push(unit.clone());
+                    per_sink_units
+                        .entry(key)
+                        .or_default()
+                        .push(self.with_sink_pre_tags(&unit, rt.pre_tags()));
                 }
             }
         }
@@ -298,5 +301,16 @@ impl SinkDispatcher {
             }
         }
         Ok(())
+    }
+
+    /// Clone `unit` and append sink `pre_tags` when present; empty tags keep a plain clone.
+    fn with_sink_pre_tags(&self, unit: &SinkRecUnit, pre_tags: &[DataField]) -> SinkRecUnit {
+        if pre_tags.is_empty() {
+            return unit.clone();
+        }
+        let mut record = (**unit.data()).clone();
+        Self::append_pre_tags(&mut record, pre_tags);
+        self.resolve_tag_conflicts(&mut record, pre_tags);
+        SinkRecUnit::with_record(*unit.id(), unit.meta().clone(), Arc::new(record))
     }
 }
