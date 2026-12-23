@@ -35,6 +35,8 @@ where
 {
     pub stage: StatStage,
     item_key: String,
+    // 保留原始目标，避免从包含 @ 和维度值的显示键反向切分。
+    pub(crate) target: Option<smol_str::SmolStr>,
     value: DataDim,
     pub stat: MeasureUnit,
     _phantom: std::marker::PhantomData<T>,
@@ -48,6 +50,7 @@ where
     pub fn new(stage: StatStage, item_key: String, value: DataDim) -> Self {
         Self {
             item_key,
+            target: None,
             value,
             stage,
             stat: MeasureUnit::new(),
@@ -129,6 +132,11 @@ where
     pub fn rec_beg_end_n(&mut self, n: usize) {
         self.stat.rec_beg_end_n(n);
     }
+    /// 返回采集时的行级目标，同一报告可以包含多个不同目标。
+    pub fn target(&self) -> Option<&str> {
+        self.target.as_deref()
+    }
+
     pub fn get_value(&self) -> &DataDim {
         &self.value
     }

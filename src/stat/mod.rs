@@ -10,6 +10,7 @@ pub use reporting::ReportEngine;
 mod alert_system;
 mod metric_aggregat;
 pub mod metric_collect;
+pub(crate) mod metric_export;
 pub mod metric_set;
 pub mod reporting;
 pub mod runtime_counters;

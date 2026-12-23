@@ -192,11 +192,13 @@ impl StatCollector {
     /// Helper method to get or create a record, avoiding unnecessary clones
     fn get_or_create_record(&mut self, dim: &StatDim) -> &mut StatRecord {
         self.record.get_or_insert_mut_ref(dim, || {
-            StatRecord::new(
+            let mut row = StatRecord::new(
                 self.require.stage.clone(),
                 dim.to_string(),
                 dim.dat_string().clone(),
-            )
+            );
+            row.target = dim.target_str().map(SmolStr::new);
+            row
         })
     }
 

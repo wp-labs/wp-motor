@@ -492,11 +492,11 @@ impl SinkRuntime {
         if let Some(group) = self.conf.group_name.as_deref()
             && !group.is_empty()
         {
-            fields.push(DataField::from_chars("wp_sink_group", group));
+            fields.push(DataField::from_chars("sink_group", group));
         }
         let sink_name = self.conf.name().clone();
         if !sink_name.is_empty() {
-            fields.push(DataField::from_chars("wp_sink_name", sink_name));
+            fields.push(DataField::from_chars("sink_name", sink_name));
         }
         if fields.is_empty() {
             None

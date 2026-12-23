@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.49.3 Unreleased]
+
+### Changed
+
+- **自监控改为指标记录**：monitor 窗口增量改为 `__name__` / `values` / `ts` / `instance` 记录并发送到全部 monitor 出口。Pick 指标保留 `wp_access_ip`，并新增 `source_name`。停机时发送尚未汇总的尾窗。
+- **统计维度字段更名**：`wp_source_type`、`wp_package_name`、`wp_rule_name`、`wp_sink_group`、`wp_sink_name` 分别改为 `source_type`、`package_name`、`rule_name`、`sink_group`、`sink_name`。source 注入、统计采集和 monitor 指标共用这套名字。
+
 ## [1.49.2] - 2026-12-12
 
 ### Fixed

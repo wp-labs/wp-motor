@@ -101,6 +101,23 @@ impl ActorMonitor {
         self.mon_s.clone()
     }
 
+    fn send_window(&self, slice: &crate::stat::metric_set::MetricSet) {
+        let Some(sink) = self.sink.current() else {
+            return;
+        };
+        let time_ms = chrono::Utc::now().timestamp_millis();
+        let records = slice.monitor_records(time_ms);
+        let units: Vec<_> = records
+            .into_iter()
+            .map(|record| SinkRecUnit::new(0, ProcMeta::Null, record.into()))
+            .collect();
+        if !units.is_empty()
+            && let Err(e) = sink.send_to_sink_batch(units)
+        {
+            error_data!("sink error:{}", e);
+        }
+    }
+
     pub async fn stat_proc(&mut self, reqs: Vec<StatReq>) -> RunResult<()> {
         info_ctrl!(
             "monitor proc start: stat_sec={}, stat_print={}",
@@ -233,16 +250,7 @@ impl ActorMonitor {
                         wparse_stat.total.show_table();
                     }
                     if run_ctrl.not_alone() {
-                        let tdc_vec = wparse_stat.slice.conv_to_tdc();
-                        if let Some(sink) = self.sink.current() {
-                            let units: Vec<SinkRecUnit> = tdc_vec
-                                .into_iter()
-                                .map(|tdc| SinkRecUnit::new(0, ProcMeta::Null, tdc.into()))
-                                .collect();
-                            if let Err(e) = sink.send_to_sink_batch(units) {
-                                error_data!("sink error:{}", e);
-                            }
-                        }
+                        self.send_window(&wparse_stat.slice);
                     }
                     wparse_stat.sum_up();
                 }
@@ -273,7 +281,7 @@ impl ActorMonitor {
             merge_collectors_to_slice(&mut runtime_stat, &mut wparse_stat.slice);
         }
         drain_sink_error_stats(&mut sink_drop_stat, &mut wparse_stat.slice);
-        // 退出前把尾部窗口并入总计：只影响打印/汇总，最终一窗不额外推送（与其它统计一致）。
+        // 退出前先把隐私计数并入尚未发送的尾窗。
         export_privacy_stats(
             &mut privacy_op_stat,
             &mut privacy_frag_stat,
@@ -282,7 +290,8 @@ impl ActorMonitor {
         if ENABLE_BACKLOG_JUDGEMENT {
             emit_backlog_judgement(&wparse_stat.slice, snapshot, self.stat_print);
         }
-        // 将尾部切片并入总计后再打印
+        // 仅发送未汇总的增量，不能重发累计总数。
+        self.send_window(&wparse_stat.slice);
         wparse_stat.sum_up();
         if self.stat_print {
             println!("\n\n============================ total stat ==============================");
@@ -579,6 +588,208 @@ log    : chars = read(log) | mask_text(pii) ;
         let before = slice.units().len();
         drain_sink_error_stats(&mut collectors, &mut slice);
         assert_eq!(slice.units().len(), before);
+    }
+
+    #[test]
+    fn monitor_metrics_preserve_targets_and_protect_reserved_fields() {
+        let mut slice = crate::stat::metric_set::MetricSet::default();
+        let mut collector = wp_stat::StatCollector::new(
+            "worker".into(),
+            StatReq {
+                stage: StatStage::Pick,
+                name: "pick_stat".into(),
+                target: StatTarget::All,
+                collect: vec![
+                    "source_type".into(),
+                    "wp_access_ip".into(),
+                    "instance".into(),
+                    "ts".into(),
+                ],
+                max: 8,
+            },
+        );
+        for (target, source_name) in [("host@a", "gateway-a"), ("host@b", "gateway-b")] {
+            let mut dim = wp_stat::DataDim::from("kafka");
+            dim.push(Some(source_name.into()));
+            dim.push(Some("fake".into()));
+            dim.push(Some("invalid".into()));
+            collector.record_task_n(target, dim, 3);
+        }
+        slice.merge_slice(ReportVariant::Stat(collector.collect_stat()));
+        let rows = slice.monitor_records(1798020001234);
+        assert_eq!(rows.len(), 2);
+        let mut labels = Vec::new();
+        for row in rows {
+            assert_eq!(
+                row.get_field_owned("__name__"),
+                Some(DataField::from_chars("__name__", "wparse_receive_data"))
+            );
+            assert_eq!(
+                row.get_field_owned("values"),
+                Some(DataField::from_int("values", 3))
+            );
+            assert_eq!(
+                row.get_field_owned("ts"),
+                Some(DataField::from_int("ts", 1798020001234))
+            );
+            assert_eq!(
+                row.get_field_owned("instance"),
+                Some(DataField::from_chars(
+                    "instance",
+                    std::process::id().to_string()
+                ))
+            );
+            assert_eq!(
+                row.get_field_owned("source_type"),
+                Some(DataField::from_chars("source_type", "kafka"))
+            );
+            let access_ip = row.get2("wp_access_ip").unwrap().get_value().to_string();
+            assert_eq!(
+                row.get2("source_name").unwrap().get_value().to_string(),
+                access_ip
+            );
+            assert!(row.get2("stage").is_none());
+            assert!(row.get2("name").is_none());
+            assert!(row.get2("value").is_none());
+            assert!(row.get2("time").is_none());
+            labels.push(access_ip);
+        }
+        labels.sort();
+        assert_eq!(labels, ["gateway-a", "gateway-b"]);
+    }
+
+    #[test]
+    fn monitor_metrics_add_source_name_from_target_without_access_ip() {
+        let mut slice = crate::stat::metric_set::MetricSet::default();
+        let mut collector = wp_stat::StatCollector::new(
+            "worker".into(),
+            StatReq {
+                stage: StatStage::Pick,
+                name: "pick_stat".into(),
+                target: StatTarget::All,
+                collect: vec!["source_type".into()],
+                max: 8,
+            },
+        );
+        collector.record_task_n("gateway-a", wp_stat::DataDim::from("file"), 2);
+        slice.merge_slice(ReportVariant::Stat(collector.collect_stat()));
+        let rows = slice.monitor_records(1798020001234);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert!(row.get2("wp_access_ip").is_none());
+        assert_eq!(
+            row.get_field_owned("source_name"),
+            Some(DataField::from_chars("source_name", "gateway-a"))
+        );
+        assert_eq!(
+            row.get_field_owned("source_type"),
+            Some(DataField::from_chars("source_type", "file"))
+        );
+    }
+
+    #[test]
+    fn monitor_metrics_skip_sink_group_recv_targets() {
+        let mut slice = crate::stat::metric_set::MetricSet::default();
+        let sink_req = StatReq {
+            stage: StatStage::Sink,
+            name: "sink_stat".into(),
+            target: StatTarget::All,
+            collect: vec!["sink_group".into(), "sink_name".into()],
+            max: 8,
+        };
+
+        let mut recv = wp_stat::StatCollector::new("demo@recv".into(), sink_req.clone());
+        recv.record_task_n_unit("demo@recv", 8);
+        slice.merge_slice(ReportVariant::Stat(recv.collect_stat()));
+
+        let mut replica = wp_stat::StatCollector::new("demo#0@recv".into(), sink_req.clone());
+        replica.record_task_n_unit("demo#0@recv", 3);
+        slice.merge_slice(ReportVariant::Stat(replica.collect_stat()));
+
+        let mut sent = wp_stat::StatCollector::new("demo/json".into(), sink_req);
+        let mut dim = wp_stat::DataDim::from("demo");
+        dim.push(Some("json".into()));
+        sent.record_task_n("demo/json", dim, 8);
+        slice.merge_slice(ReportVariant::Stat(sent.collect_stat()));
+
+        let rows = slice.monitor_records(1798020001234);
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(
+            row.get_field_owned("__name__"),
+            Some(DataField::from_chars("__name__", "wparse_send_to_sink"))
+        );
+        assert_eq!(
+            row.get_field_owned("values"),
+            Some(DataField::from_int("values", 8))
+        );
+        assert_eq!(
+            row.get_field_owned("sink_group"),
+            Some(DataField::from_chars("sink_group", "demo"))
+        );
+        assert_eq!(
+            row.get_field_owned("sink_name"),
+            Some(DataField::from_chars("sink_name", "json"))
+        );
+    }
+
+    #[tokio::test]
+    async fn monitor_drains_only_pending_sink_success_on_stop() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let group = TaskGroup::new("monitor-tail", ShutdownCmd::Immediate);
+        let mut monitor = ActorMonitor::new(
+            group.subscribe(),
+            MonitorSinkHandle::new(Some(SinkTerminal::Channel(tx))),
+            false,
+            60,
+        );
+        let mut collector = wp_stat::StatCollector::new(
+            "output".into(),
+            StatReq {
+                stage: StatStage::Sink,
+                name: "sink_stat".into(),
+                target: StatTarget::All,
+                collect: vec![],
+                max: 8,
+            },
+        );
+        collector.record_begin("out", ());
+        collector.record_task("out", ());
+        monitor
+            .send_agent()
+            .try_send(ReportVariant::Stat(collector.collect_stat()))
+            .unwrap();
+        group.cmd_stop_now().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), monitor.stat_proc(vec![]))
+            .await
+            .unwrap()
+            .unwrap();
+        let package = rx.try_recv().unwrap();
+        for unit in &package {
+            assert!(unit.data().get2("__name__").is_some());
+            assert!(unit.data().get2("name").is_none());
+            assert!(unit.data().get2("stage").is_none());
+        }
+        let metric = package
+            .iter()
+            .map(|u| u.data())
+            .find(|row| {
+                row.get_field_owned("__name__")
+                    == Some(DataField::from_chars("__name__", "wparse_send_to_sink"))
+            })
+            .unwrap();
+        assert_eq!(
+            metric.get_field_owned("values"),
+            Some(DataField::from_int("values", 1))
+        );
+        assert_eq!(
+            metric.get_field_owned("instance"),
+            Some(DataField::from_chars(
+                "instance",
+                std::process::id().to_string()
+            ))
+        );
+        assert!(rx.try_recv().is_err());
     }
 
     #[tokio::test]
