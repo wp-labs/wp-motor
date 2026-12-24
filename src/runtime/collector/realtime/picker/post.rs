@@ -23,11 +23,11 @@ fn normalize_source_type(raw: &str) -> Option<&'static str> {
 
 fn resolve_source_type(src_key: &str, event: &wp_connector_api::SourceEvent) -> String {
     // 优先级：
-    // 1) 显式 wp_source_type 标签（最可信）；
+    // 1) 显式 source_type 标签（最可信）；
     // 2) access_source 的标准化映射；
     // 3) source key 前缀兜底；
     // 4) unknown。
-    if let Some(v) = event.tags.get("wp_source_type").filter(|v| !v.is_empty()) {
+    if let Some(v) = event.tags.get("source_type").filter(|v| !v.is_empty()) {
         return v.to_string();
     }
     if let Some(v) = event
@@ -184,7 +184,7 @@ mod tests {
             target.to_string(),
             vec![StatReq::simple_test(
                 StatTarget::All,
-                vec!["wp_source_type".to_string(), "wp_access_ip".to_string()],
+                vec!["source_type".to_string(), "wp_access_ip".to_string()],
                 10,
             )],
         )
@@ -271,7 +271,7 @@ mod tests {
                 .get_data()
                 .iter()
                 .any(|r| r.get_value().to_string() == "file,*"),
-            "file source should keep wp_source_type even when wp_access_ip is missing"
+            "file source should keep source_type even when wp_access_ip is missing"
         );
     }
 }

@@ -34,61 +34,16 @@ fn extract_metric_dimensions_with_target(tdo: &DataRecord, collects: &[String]) 
     let mut data = DataDim::with_capacity(collects.len());
     let formatter = Raw;
     for key in collects {
-        match key.as_str() {
-            "wp_source_type" => {
-                let value = tdo
-                    .field("wp_source_type")
-                    .map(|x| formatter.fmt_field(x).to_string());
-                data.push(value);
-            }
-            "wp_access_ip" => {
-                let value = tdo
-                    .field("wp_access_ip")
-                    .map(|x| formatter.fmt_field(x).to_string());
-                data.push(value);
-            }
-            "wp_package_name" => {
-                let value = tdo
-                    .field("wp_package_name")
-                    .map(|x| formatter.fmt_field(x).to_string());
-                data.push(value);
-            }
-            "wp_rule_name" => {
-                let value = tdo
-                    .field("wp_rule_name")
-                    .map(|x| formatter.fmt_field(x).to_string());
-                data.push(value);
-            }
-            "wp_sink_group" => {
-                let value = tdo
-                    .field("wp_sink_group")
-                    .map(|x| formatter.fmt_field(x).to_string());
-                data.push(value);
-            }
-            "wp_sink_name" => {
-                let value = tdo
-                    .field("wp_sink_name")
-                    .map(|x| formatter.fmt_field(x).to_string());
-                data.push(value);
-            }
-            _ => {
-                let value = tdo.field(key.as_str());
-                data.push(value.map(|x| formatter.fmt_field(x).to_string()));
-            }
-        }
+        let value = tdo.field(key.as_str());
+        data.push(value.map(|x| formatter.fmt_field(x).to_string()));
     }
     data
 }
 
 fn extract_metric_dimensions_from_target_only(collects: &[String], _target: &str) -> DataDim {
     let mut data = DataDim::with_capacity(collects.len());
-    for key in collects {
-        match key.as_str() {
-            "wp_package_name" | "wp_rule_name" | "wp_sink_group" | "wp_sink_name" => {
-                data.push(None)
-            }
-            _ => data.push(None),
-        }
+    for _ in collects {
+        data.push(None);
     }
     data
 }
@@ -97,7 +52,7 @@ fn is_target_only_collect(collects: &[String]) -> bool {
     collects.iter().all(|k| {
         matches!(
             k.as_str(),
-            "wp_package_name" | "wp_rule_name" | "wp_sink_group" | "wp_sink_name"
+            "package_name" | "rule_name" | "sink_group" | "sink_name"
         )
     })
 }
@@ -329,10 +284,10 @@ impl MetricCollectors {
         }
     }
 
-    /// Batch record helper for `(wp_source_type, wp_access_ip)` dimensions.
+    /// Batch record helper for `(source_type, wp_access_ip)` dimensions.
     ///
-    /// `wp_source_type` 为必填基础维度；`wp_access_ip` 允许缺失（例如 file/kafka）。
-    /// 对于缺失 `wp_access_ip` 的事件，仍以 `(wp_source_type, None)` 参与聚合。
+    /// `source_type` 为必填基础维度；`wp_access_ip` 允许缺失（例如 file/kafka）。
+    /// 对于缺失 `wp_access_ip` 的事件，仍以 `(source_type, None)` 参与聚合。
     pub fn record_task_batch_by_source_ip(
         &mut self,
         target: &str,
@@ -516,13 +471,13 @@ mod tests {
             "monitor/victoriametrics".to_string(),
             vec![StatReq::simple_test(
                 StatTarget::All,
-                vec!["wp_sink_group".to_string(), "wp_sink_name".to_string()],
+                vec!["sink_group".to_string(), "sink_name".to_string()],
                 10,
             )],
         );
         let record = DataRecord::from(vec![
-            DataField::from_chars("wp_sink_group", "residue"),
-            DataField::from_chars("wp_sink_name", "residue"),
+            DataField::from_chars("sink_group", "residue"),
+            DataField::from_chars("sink_name", "residue"),
         ]);
 
         collectors.record_begin("monitor/victoriametrics", Some(&record));
@@ -544,13 +499,13 @@ mod tests {
             "pkg_a/rule_a".to_string(),
             vec![StatReq::simple_test(
                 StatTarget::All,
-                vec!["wp_package_name".to_string(), "wp_rule_name".to_string()],
+                vec!["package_name".to_string(), "rule_name".to_string()],
                 10,
             )],
         );
         let record = DataRecord::from(vec![
-            DataField::from_chars("wp_package_name", "pkg_b"),
-            DataField::from_chars("wp_rule_name", "rule_b"),
+            DataField::from_chars("package_name", "pkg_b"),
+            DataField::from_chars("rule_name", "rule_b"),
         ]);
 
         collectors.record_begin("pkg_a/rule_a", Some(&record));
@@ -569,7 +524,7 @@ mod tests {
             "src/file_demo".to_string(),
             vec![StatReq::simple_test(
                 StatTarget::All,
-                vec!["wp_source_type".to_string(), "wp_access_ip".to_string()],
+                vec!["source_type".to_string(), "wp_access_ip".to_string()],
                 10,
             )],
         );

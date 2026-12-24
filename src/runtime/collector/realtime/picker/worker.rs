@@ -293,11 +293,6 @@ impl SourceWorker {
                     rt_name,
                     self.picker.pending_count()
                 );
-                if !stat_ext.has_pending_data() {
-                    // 本周期无新增数据时也触发一次 unit 桶，避免监控侧“断点”。
-                    let source_id = source.identifier();
-                    stat_ext.touch_task_unit(source_id.as_str());
-                }
                 info_mtrc!(
                     "{} pick-pending bytes: {}",
                     rt_name,
@@ -314,11 +309,6 @@ impl SourceWorker {
             if !sleep_dur.is_zero() {
                 sleep(sleep_dur).await;
             }
-        }
-        if !stat_ext.has_pending_data() {
-            // 退出前做同样的兜底触发，确保最后一个周期仍有可观测数据。
-            let source_id = source.identifier();
-            stat_ext.touch_task_unit(source_id.as_str());
         }
         stat_ext
             .send_stat(&self.mon_s)
@@ -371,7 +361,7 @@ mod tests {
         SourceBatch, SourceError, SourceEvent, SourceReason, SourceResult, Tags,
     };
     use wp_model_core::raw::RawData;
-    use wp_stat::ReportVariant;
+    use wp_stat::{ReportVariant, StatReq, StatStage, StatTarget};
 
     const TEST_MONITOR_CHANNEL_CAP: usize = 4;
     const TEST_PARSE_CHANNEL_CAP: usize = 32;
@@ -672,6 +662,86 @@ mod tests {
         assert!(res.is_ok(), "run loop should finish after finite source");
         res.unwrap()
             .expect("finite source should not cause run loop errors");
+        drop(worker);
+        drain.await.unwrap();
+    }
+
+    struct IdleSource {
+        id: String,
+    }
+    #[async_trait]
+    impl DataSource for IdleSource {
+        async fn receive(&mut self) -> SourceResult<SourceBatch> {
+            tsleep(std::time::Duration::from_millis(
+                TEST_LOOPING_SOURCE_YIELD_MS,
+            ))
+            .await;
+            Err(SourceError::from(SourceReason::NotData))
+        }
+        fn try_receive(&mut self) -> Option<SourceBatch> {
+            None
+        }
+        fn can_try_receive(&mut self) -> bool {
+            false
+        }
+        fn identifier(&self) -> String {
+            self.id.clone()
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_pick_window_does_not_emit_dimensionless_unit_row() {
+        let (mon_tx, mut mon_rx) = mpsc::channel::<ReportVariant>(32);
+        let (parse_tx, parse_rx) = mpsc::channel::<SourceBatch>(TEST_PARSE_CHANNEL_CAP);
+        let mut worker = SourceWorker::new(
+            0,
+            None,
+            300,
+            mon_tx,
+            ParseDispatchRouter::new(vec![ParseWorkerSender::new(parse_tx)]),
+            None,
+            None,
+        );
+        let drain = tokio::spawn(async move {
+            let mut rx = parse_rx;
+            while rx.recv().await.is_some() {}
+        });
+
+        let mut source = IdleSource { id: "tcp_1".into() };
+        let (cmd_tx, cmd_rx) = broadcast(TEST_CMD_BUFFER_CAP);
+        tokio::spawn(async move {
+            tsleep(std::time::Duration::from_millis(350)).await;
+            let _ = cmd_tx
+                .broadcast(ActorCtrlCmd::Stop(ShutdownCmd::Immediate))
+                .await;
+        });
+
+        let pick_req = StatReq {
+            stage: StatStage::Pick,
+            name: "pick_stat".into(),
+            target: StatTarget::All,
+            collect: vec!["source_type".into(), "wp_access_ip".into()],
+            max: 8,
+        };
+        let res = tokio::time::timeout(
+            std::time::Duration::from_secs(TEST_TIMEOUT_SECS),
+            worker.run_dispatch_loop(&mut source, cmd_rx, None, vec![pick_req]),
+        )
+        .await;
+        assert!(res.is_ok(), "idle picker should stop within timeout");
+        res.unwrap().expect("idle picker should exit cleanly");
+
+        let mut idle_rows = Vec::new();
+        while let Ok(ReportVariant::Stat(report)) = mon_rx.try_recv() {
+            if report.get_name() == "pick_stat" {
+                idle_rows.extend(report.get_data().iter().cloned());
+            }
+        }
+        assert!(
+            idle_rows.is_empty(),
+            "idle pick windows should not emit unit rows, got {idle_rows:?}"
+        );
+
         drop(worker);
         drain.await.unwrap();
     }
