@@ -735,6 +735,7 @@ log    : chars = read(log) | mask_text(pii) ;
 
     #[tokio::test]
     async fn monitor_drains_only_pending_sink_success_on_stop() {
+        let _g = PRIVACY_STATS_LOCK.lock().await;
         let (tx, mut rx) = mpsc::channel(4);
         let group = TaskGroup::new("monitor-tail", ShutdownCmd::Immediate);
         let mut monitor = ActorMonitor::new(
@@ -809,6 +810,7 @@ log    : chars = read(log) | mask_text(pii) ;
 
     #[tokio::test]
     async fn monitor_sink_handle_can_be_replaced() {
+        let _g = PRIVACY_STATS_LOCK.lock().await;
         let (old_tx, mut old_rx) = mpsc::channel(4);
         let (new_tx, mut new_rx) = mpsc::channel(4);
         let sink = MonitorSinkHandle::new(Some(SinkTerminal::Channel(old_tx)));
