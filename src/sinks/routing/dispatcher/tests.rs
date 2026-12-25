@@ -1281,4 +1281,107 @@ fn ingress_stat_records_group_recv_batch() {
     assert_eq!(report.get_data()[0].stat.success, 7);
 }
 
+#[tokio::test(flavor = "current_thread")]
+async fn direct_batch_applies_per_sink_pre_tags() {
+    use crate::sinks::SinkPackage;
+    use async_trait::async_trait;
+    use std::sync::Mutex;
+    use wp_connector_api::{AsyncCtrl, AsyncRawDataSink, AsyncRecordSink, SinkResult};
+    use wp_model_core::model::DataField;
+
+    struct CaptureSink {
+        records: Arc<Mutex<Vec<DataRecord>>>,
+    }
+
+    #[async_trait]
+    impl AsyncCtrl for CaptureSink {
+        async fn stop(&mut self) -> SinkResult<()> {
+            Ok(())
+        }
+
+        async fn reconnect(&mut self) -> SinkResult<()> {
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl AsyncRecordSink for CaptureSink {
+        async fn sink_record(&mut self, data: &DataRecord) -> SinkResult<()> {
+            self.records.lock().unwrap().push(data.clone());
+            Ok(())
+        }
+
+        async fn sink_records(&mut self, data: Vec<Arc<DataRecord>>) -> SinkResult<()> {
+            let mut guard = self.records.lock().unwrap();
+            for record in data {
+                guard.push((*record).clone());
+            }
+            Ok(())
+        }
+    }
+
+    #[async_trait]
+    impl AsyncRawDataSink for CaptureSink {
+        async fn sink_str(&mut self, _data: &str) -> SinkResult<()> {
+            Ok(())
+        }
+
+        async fn sink_bytes(&mut self, _data: &[u8]) -> SinkResult<()> {
+            Ok(())
+        }
+
+        async fn sink_str_batch(&mut self, _data: Vec<&str>) -> SinkResult<()> {
+            Ok(())
+        }
+
+        async fn sink_bytes_batch(&mut self, _data: Vec<&[u8]>) -> SinkResult<()> {
+            Ok(())
+        }
+    }
+
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let mut sink_conf = SinkInstanceConf::null_new("miss".to_string(), TextFmt::Json, None);
+    sink_conf.set_tags(vec!["stage:miss".to_string()]);
+    let sink_rt = SinkRuntime::with_batch_size(
+        "./rescue".to_string(),
+        "miss".to_string(),
+        sink_conf,
+        SinkBackendType::Proxy(Box::new(CaptureSink {
+            records: Arc::clone(&captured),
+        })),
+        None,
+        Vec::new(),
+        1,
+    );
+
+    let mut group = FlexGroup::default();
+    group.name = "miss".to_string();
+    let mut disp = SinkDispatcher::new(SinkGroupConf::Flexi(group), SinkResUnit::use_null());
+    disp.append(sink_rt);
+
+    let mut rec = DataRecord::default();
+    rec.append(DataField::from_chars("raw", "hello"));
+    rec.append(DataField::from_chars("src_key", "gen_file"));
+    let pkg = SinkPackage::from_units(vec![SinkRecUnit::with_record(
+        1,
+        crate::sinks::ProcMeta::WplName("miss".to_string()),
+        Arc::new(rec),
+    )]);
+
+    disp.group_sink_batch_direct(pkg, None, None)
+        .await
+        .expect("direct batch send");
+
+    let records = captured.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert!(matches!(
+        records[0].get_value("stage"),
+        Some(Value::Chars(v)) if v == "miss"
+    ));
+    assert!(matches!(
+        records[0].get_value("raw"),
+        Some(Value::Chars(v)) if v == "hello"
+    ));
+}
+
 // 隐私相关逻辑与字段已移除：对应行为测试一并删除
