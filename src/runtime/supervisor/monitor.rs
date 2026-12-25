@@ -101,12 +101,12 @@ impl ActorMonitor {
         self.mon_s.clone()
     }
 
-    fn send_window(&self, slice: &crate::stat::metric_set::MetricSet) {
+    fn send_window(&self, metrics: &crate::stat::metric_set::MetricSet) {
         let Some(sink) = self.sink.current() else {
             return;
         };
         let time_ms = chrono::Utc::now().timestamp_millis();
-        let records = slice.monitor_records(time_ms);
+        let records = metrics.monitor_records(time_ms);
         let units: Vec<_> = records
             .into_iter()
             .map(|record| SinkRecUnit::new(0, ProcMeta::Null, record.into()))
@@ -249,10 +249,11 @@ impl ActorMonitor {
                         println!("sum stat:");
                         wparse_stat.total.show_table();
                     }
-                    if run_ctrl.not_alone() {
-                        self.send_window(&wparse_stat.slice);
-                    }
+                    // 终端表仍按原时机打印本窗和上一窗累计；随后合并并导出进程累计。
                     wparse_stat.sum_up();
+                    if run_ctrl.not_alone() {
+                        self.send_window(&wparse_stat.total);
+                    }
                 }
             }
         }
@@ -290,9 +291,9 @@ impl ActorMonitor {
         if ENABLE_BACKLOG_JUDGEMENT {
             emit_backlog_judgement(&wparse_stat.slice, snapshot, self.stat_print);
         }
-        // 仅发送未汇总的增量，不能重发累计总数。
-        self.send_window(&wparse_stat.slice);
+        // 尾窗同样先并入进程累计，再导出累计快照。
         wparse_stat.sum_up();
+        self.send_window(&wparse_stat.total);
         if self.stat_print {
             println!("\n\n============================ total stat ==============================");
             wparse_stat.total.show_table();
@@ -405,11 +406,7 @@ fn emit_backlog_judgement(
         if target.starts_with("__runtime") {
             continue;
         }
-        let amount: u64 = report
-            .get_data()
-            .iter()
-            .map(|r| r.stat.success as u64)
-            .sum();
+        let amount: u64 = report.get_data().iter().map(|r| r.stat.success).sum();
         if amount == 0 {
             continue;
         }
@@ -501,6 +498,7 @@ mod tests {
     use wp_stat::{StatRecorder, StatReq, StatTarget};
 
     /// 多个用例都会 drain 进程级隐私计数注册表，必须串行。
+    /// `stat_proc` 每轮都会 `snapshot()` 取走增量，启动 monitor 的用例也要拿这把锁。
     static PRIVACY_STATS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     #[tokio::test]
@@ -845,7 +843,7 @@ log    : chars = read(log) | mask_text(pii) ;
 
     #[tokio::test]
     async fn monitor_drains_only_pending_sink_success_on_stop() {
-        let _g = PRIVACY_STATS_LOCK.lock().await;
+        let _privacy = PRIVACY_STATS_LOCK.lock().await;
         let (tx, mut rx) = mpsc::channel(4);
         let group = TaskGroup::new("monitor-tail", ShutdownCmd::Immediate);
         let mut monitor = ActorMonitor::new(
@@ -920,7 +918,7 @@ log    : chars = read(log) | mask_text(pii) ;
 
     #[tokio::test]
     async fn monitor_sink_handle_can_be_replaced() {
-        let _g = PRIVACY_STATS_LOCK.lock().await;
+        let _privacy = PRIVACY_STATS_LOCK.lock().await;
         let (old_tx, mut old_rx) = mpsc::channel(4);
         let (new_tx, mut new_rx) = mpsc::channel(4);
         let sink = MonitorSinkHandle::new(Some(SinkTerminal::Channel(old_tx)));
@@ -973,8 +971,99 @@ log    : chars = read(log) | mask_text(pii) ;
         task.await.expect("monitor task join");
     }
 
+    fn pick_stat_req() -> StatReq {
+        StatReq {
+            stage: StatStage::Pick,
+            name: "pick_stat".into(),
+            target: StatTarget::All,
+            collect: vec!["source_type".into()],
+            max: 8,
+        }
+    }
+
+    fn pick_report(count: usize) -> ReportVariant {
+        let mut collector = wp_stat::StatCollector::new("tcp_1".into(), pick_stat_req());
+        collector.record_task_n("tcp_1", wp_stat::DataDim::from("tcp"), count);
+        ReportVariant::Stat(collector.collect_stat())
+    }
+
+    fn metric_values(package: &[SinkRecUnit], name: &str) -> Vec<i64> {
+        package
+            .iter()
+            .map(|unit| unit.data())
+            .filter(|row| {
+                row.get_field_owned("__name__") == Some(DataField::from_chars("__name__", name))
+            })
+            .map(|row| {
+                row.get2("values")
+                    .and_then(|field| field.get_value().to_string().parse().ok())
+                    .unwrap_or(-1)
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn monitor_exports_process_cumulative_values_across_windows() {
+        let _privacy = PRIVACY_STATS_LOCK.lock().await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let group = TaskGroup::new("monitor-cumulative", ShutdownCmd::Immediate);
+        let mut monitor = ActorMonitor::new(
+            group.subscribe(),
+            MonitorSinkHandle::new(Some(SinkTerminal::Channel(tx))),
+            false,
+            1,
+        );
+        let mon_send = monitor.send_agent();
+        let task = tokio::spawn(async move {
+            monitor
+                .stat_proc(vec![pick_stat_req()])
+                .await
+                .expect("monitor stat proc");
+        });
+
+        mon_send.try_send(pick_report(3)).expect("first window");
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("first export")
+            .expect("first package");
+        assert_eq!(metric_values(&first, "wparse_receive_data"), vec![3]);
+
+        mon_send.try_send(pick_report(2)).expect("second window");
+        let second = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("second export")
+            .expect("second package");
+        assert_eq!(metric_values(&second, "wparse_receive_data"), vec![5]);
+
+        let idle = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("idle export")
+            .expect("idle package");
+        assert_eq!(metric_values(&idle, "wparse_receive_data"), vec![5]);
+        let idle_row = idle
+            .iter()
+            .map(|unit| unit.data())
+            .find(|row| {
+                row.get_field_owned("__name__")
+                    == Some(DataField::from_chars("__name__", "wparse_receive_data"))
+            })
+            .expect("idle pick series");
+        assert_eq!(
+            idle_row.get_field_owned("source_type"),
+            Some(DataField::from_chars("source_type", "tcp"))
+        );
+        assert_eq!(
+            idle_row.get_field_owned("source_name"),
+            Some(DataField::from_chars("source_name", "tcp_1"))
+        );
+
+        group.cmd_stop_now().await.expect("stop monitor");
+        task.await.expect("monitor task join");
+    }
+
     #[tokio::test]
     async fn monitor_stop_completes_when_sink_channel_already_closed() {
+        let _privacy = PRIVACY_STATS_LOCK.lock().await;
         let (tx, rx) = mpsc::channel(4);
         drop(rx);
         let group = TaskGroup::new("monitor-closed-tail", ShutdownCmd::Immediate);

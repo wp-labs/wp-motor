@@ -1,6 +1,7 @@
 use std::sync::OnceLock;
 
 use wp_model_core::model::{DataField, DataRecord};
+use wp_stat::wrapping_i64_counter_value;
 use wp_stat::{StatReport, StatStage};
 
 static PID: OnceLock<String> = OnceLock::new();
@@ -9,7 +10,7 @@ fn monitor_instance() -> &'static str {
     PID.get_or_init(|| std::process::id().to_string())
 }
 
-/// 将统计窗口转成 monitor 指标记录。
+/// 将累计统计转成 monitor 指标记录。整批共用毫秒时间。
 pub(crate) fn monitor_metric_records(units: &[StatReport], time_ms: i64) -> Vec<DataRecord> {
     let pid = monitor_instance();
     let mut records = Vec::new();
@@ -26,7 +27,10 @@ pub(crate) fn monitor_metric_records(units: &[StatReport], time_ms: i64) -> Vec<
             }
             let mut record = DataRecord::default();
             record.append(DataField::from_chars("__name__", metric_name));
-            record.append(DataField::from_int("values", count as i64));
+            record.append(DataField::from_int(
+                "values",
+                wrapping_i64_counter_value(count),
+            ));
             record.append(DataField::from_int("ts", time_ms));
             record.append(DataField::from_chars("instance", pid));
             append_metric_labels(
@@ -41,7 +45,7 @@ pub(crate) fn monitor_metric_records(units: &[StatReport], time_ms: i64) -> Vec<
     records
 }
 
-fn monitor_metric(report: &StatReport, total: usize, success: usize) -> (&str, usize) {
+fn monitor_metric(report: &StatReport, total: u64, success: u64) -> (&str, u64) {
     let req = report.get_req();
     let runtime = report.target_identity() == Some("__runtime");
     match (&req.stage, req.name.as_str()) {
@@ -159,5 +163,11 @@ mod tests {
                 Some(DataField::from_int("values", 1))
             );
         }
+    }
+
+    #[test]
+    fn monitor_values_wrap_to_zero_after_i64_max() {
+        assert_eq!(wrapping_i64_counter_value(i64::MAX as u64), i64::MAX);
+        assert_eq!(wrapping_i64_counter_value(i64::MAX as u64 + 1), 0);
     }
 }

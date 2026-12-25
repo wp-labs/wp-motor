@@ -7,6 +7,15 @@ use chrono::{Local, NaiveDateTime};
 use crate::traits::SliceMetrics;
 use wp_model_core::model::DataField;
 
+/// 将 `u64` 计数映射到 `DataField` / monitor 可导出的非负 `i64`。
+///
+/// 计算层按 `u64` 累加；只有写出时才处理超过 [`i64::MAX`] 的值，回绕到 `0`，
+/// 避免直接转成 `i64` 后变成负数。
+#[inline]
+pub fn wrapping_i64_counter_value(count: u64) -> i64 {
+    (count & (i64::MAX as u64)) as i64
+}
+
 thread_local! {
     static FAST_NOW_CACHE: RefCell<FastNow> = RefCell::new(FastNow::new());
 }
@@ -151,8 +160,8 @@ impl Importance {
 #[derive(Clone, Debug)]
 pub struct MeasureUnit {
     pub timer: TimedStat,
-    pub total: usize,
-    pub success: usize,
+    pub total: u64,
+    pub success: u64,
 }
 
 impl MeasureUnit {
@@ -164,7 +173,7 @@ impl MeasureUnit {
         }
     }
 
-    pub fn suc_cnt(&self) -> usize {
+    pub fn suc_cnt(&self) -> u64 {
         self.success
     }
 
@@ -184,8 +193,8 @@ impl MeasureUnit {
     }
     pub fn to_tdc(&self) -> Vec<DataField> {
         vec![
-            DataField::from_int("total", self.total as i64),
-            DataField::from_int("success", self.success as i64),
+            DataField::from_int("total", wrapping_i64_counter_value(self.total)),
+            DataField::from_int("success", wrapping_i64_counter_value(self.success)),
             DataField::from_float("suc_rate", self.suc_rate()),
             DataField::from_float("speed", self.speed() / 10000.0),
             DataField::from_time("beg_time", self.timer.beg),
@@ -207,21 +216,21 @@ impl SliceMetrics for MeasureUnit {
 
     fn add(&mut self, other: &Self) {
         self.timer.max_merge(&other.timer);
-        self.total += other.total;
-        self.success += other.success;
+        self.total = self.total.wrapping_add(other.total);
+        self.success = self.success.wrapping_add(other.success);
     }
 
     fn rec_in(&mut self) {
-        self.total += 1;
+        self.total = self.total.wrapping_add(1);
     }
     fn rec_suc(&mut self) {
-        self.success += 1;
+        self.success = self.success.wrapping_add(1);
         //trace!(target: "stat","rulesuc! {}", self.success );
     }
     fn rec_end(&mut self) {}
 
     fn get_total(&self) -> u64 {
-        self.total as u64
+        self.total
     }
 }
 
@@ -255,14 +264,14 @@ impl MeasureUnit {
         if n == 0 {
             return;
         }
-        self.total = self.total.saturating_add(n);
+        self.total = self.total.wrapping_add(n as u64);
     }
 
     pub fn rec_suc_n(&mut self, n: usize) {
         if n == 0 {
             return;
         }
-        self.success = self.success.saturating_add(n);
+        self.success = self.success.wrapping_add(n as u64);
     }
 
     /// Batch increment for total and success counters.
@@ -278,6 +287,14 @@ mod tests {
     use super::*;
     use std::thread::sleep;
     use std::time::Duration;
+
+    #[test]
+    fn wrapping_value_keeps_export_non_negative() {
+        assert_eq!(wrapping_i64_counter_value(i64::MAX as u64), i64::MAX);
+        assert_eq!(wrapping_i64_counter_value(i64::MAX as u64 + 1), 0);
+        assert_eq!(wrapping_i64_counter_value(i64::MAX as u64 + 4), 3);
+        assert_eq!(wrapping_i64_counter_value(u64::MAX), i64::MAX);
+    }
 
     #[test]
     fn test_measure_unit_new() {
@@ -366,6 +383,44 @@ mod tests {
 
         assert_eq!(unit1.total, 15);
         assert_eq!(unit1.success, 10);
+    }
+
+    #[test]
+    fn counters_keep_u64_past_i64_max_and_wrap_on_export() {
+        let max = i64::MAX as u64;
+
+        let mut single = MeasureUnit::new();
+        single.total = max;
+        single.success = max;
+        single.rec_in();
+        single.rec_suc();
+        assert_eq!(single.total, max + 1);
+        assert_eq!(single.success, max + 1);
+        assert_eq!(single.to_tdc()[0], DataField::from_int("total", 0));
+        assert_eq!(single.to_tdc()[1], DataField::from_int("success", 0));
+
+        let mut batch = MeasureUnit::new();
+        batch.total = max;
+        batch.success = max;
+        batch.rec_in_n(1);
+        batch.rec_suc_n(1);
+        assert_eq!(batch.total, max + 1);
+        assert_eq!(batch.success, max + 1);
+
+        let mut left = MeasureUnit::new();
+        left.total = max;
+        left.success = max;
+        let mut right = MeasureUnit::new();
+        right.total = 1;
+        right.success = 1;
+        left.add(&right);
+        assert_eq!(left.total, max + 1);
+        assert_eq!(left.success, max + 1);
+
+        let mut overflow = MeasureUnit::new();
+        overflow.total = u64::MAX;
+        overflow.rec_in();
+        assert_eq!(overflow.total, 0);
     }
 
     #[test]
