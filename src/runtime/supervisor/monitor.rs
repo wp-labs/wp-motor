@@ -114,7 +114,7 @@ impl ActorMonitor {
         if !units.is_empty()
             && let Err(e) = sink.send_to_sink_batch(units)
         {
-            error_data!("sink error:{}", e);
+            warn_data!("sink error:{}", e);
         }
     }
 
@@ -859,6 +859,28 @@ log    : chars = read(log) | mask_text(pii) ;
 
         group.cmd_stop_now().await.expect("stop monitor");
         task.await.expect("monitor task join");
+    }
+
+    #[tokio::test]
+    async fn monitor_stop_completes_when_sink_channel_already_closed() {
+        let (tx, rx) = mpsc::channel(4);
+        drop(rx);
+        let group = TaskGroup::new("monitor-closed-tail", ShutdownCmd::Immediate);
+        let mut monitor = ActorMonitor::new(
+            group.subscribe(),
+            MonitorSinkHandle::new(Some(SinkTerminal::Channel(tx))),
+            false,
+            60,
+        );
+        monitor
+            .send_agent()
+            .try_send(ReportVariant::Stat(sample_sink_stat()))
+            .unwrap();
+        group.cmd_stop_now().await.unwrap();
+        tokio::time::timeout(Duration::from_secs(3), monitor.stat_proc(vec![]))
+            .await
+            .unwrap()
+            .unwrap();
     }
 }
 

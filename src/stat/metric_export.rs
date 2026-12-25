@@ -15,17 +15,11 @@ pub(crate) fn monitor_metric_records(units: &[StatReport], time_ms: i64) -> Vec<
     let mut records = Vec::new();
     for report in units {
         let req = report.get_req();
+        if req.name.is_empty() {
+            continue;
+        }
         for row in report.get_data() {
-            let Some((metric_name, count)) =
-                monitor_metric(report, row.stat.total, row.stat.success)
-            else {
-                warn_mtrc!(
-                    "skip undefined monitor metric: stage={} name={}",
-                    req.stage,
-                    req.name
-                );
-                continue;
-            };
+            let (metric_name, count) = monitor_metric(report, row.stat.total, row.stat.success);
             let target = row.target().or(report.target_identity());
             if target.is_some_and(|value| value.ends_with("@recv")) {
                 continue;
@@ -47,26 +41,25 @@ pub(crate) fn monitor_metric_records(units: &[StatReport], time_ms: i64) -> Vec<
     records
 }
 
-fn monitor_metric(
-    report: &StatReport,
-    total: usize,
-    success: usize,
-) -> Option<(&'static str, usize)> {
+fn monitor_metric(report: &StatReport, total: usize, success: usize) -> (&str, usize) {
     let req = report.get_req();
     let runtime = report.target_identity() == Some("__runtime");
     match (&req.stage, req.name.as_str()) {
-        (StatStage::Sink, _) if runtime => Some(("wparse_runtime_total", total)),
-        (StatStage::Pick, "pick_stat") => Some(("wparse_receive_data", total)),
-        (StatStage::Parse, "parse_stat") => Some(("wparse_parse_all", total)),
-        (StatStage::Sink, "sink_stat") => Some(("wparse_send_to_sink", success)),
-        (StatStage::Sink, "sink_dropped_total") => Some(("wparse_sink_dropped_total", total)),
-        (StatStage::Privacy, "oml_privacy_handled_total") => {
-            Some(("oml_privacy_handled_total", total))
-        }
+        (StatStage::Sink, _) if runtime => ("wparse_runtime_total", total),
+        (StatStage::Pick, "pick_stat") => ("wparse_receive_data", total),
+        (StatStage::Parse, "parse_stat") => ("wparse_parse_all", total),
+        (StatStage::Parse, "kdb_reload") => ("kdb_reload", total),
+        (StatStage::Parse, "kdb_cache") => ("kdb_cache", total),
+        (StatStage::Parse, "kdb_query") => ("kdb_query", total),
+        (StatStage::Parse, "kdb_query_latency_bucket") => ("kdb_query_latency_bucket", total),
+        (StatStage::Sink, "sink_stat") => ("wparse_send_to_sink", success),
+        (StatStage::Sink, "sink_dropped_total") => ("wparse_sink_dropped_total", total),
+        (StatStage::Privacy, "oml_privacy_handled_total") => ("oml_privacy_handled_total", total),
         (StatStage::Privacy, "oml_privacy_fragments_total") => {
-            Some(("oml_privacy_fragments_total", total))
+            ("oml_privacy_fragments_total", total)
         }
-        _ => None,
+        // 自定义统计键沿用配置名导出，通用计数使用 total。
+        _ => (req.name.as_str(), total),
     }
 }
 
@@ -114,5 +107,57 @@ fn append_metric_labels(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wp_stat::{DataDim, StatCollector, StatRecorder, StatReq, StatTarget};
+
+    fn report_with_name(name: &str) -> StatReport {
+        let mut collector = StatCollector::new(
+            "worker".to_string(),
+            StatReq {
+                stage: StatStage::Parse,
+                name: name.to_string(),
+                target: StatTarget::All,
+                collect: Vec::new(),
+                max: 8,
+            },
+        );
+        collector.record_task("worker", DataDim::from("sample"));
+        collector.collect_stat()
+    }
+
+    #[test]
+    fn empty_metric_name_is_skipped_without_output() {
+        let report = report_with_name("");
+
+        assert!(monitor_metric_records(&[report], 1).is_empty());
+    }
+
+    #[test]
+    fn knowledge_and_custom_metric_names_are_exported() {
+        for name in [
+            "kdb_reload",
+            "kdb_cache",
+            "kdb_query",
+            "kdb_query_latency_bucket",
+            "custom_metric",
+        ] {
+            let report = report_with_name(name);
+            let records = monitor_metric_records(&[report], 1);
+
+            assert_eq!(records.len(), 1, "metric {name} should be exported");
+            assert_eq!(
+                records[0].get_field_owned("__name__"),
+                Some(DataField::from_chars("__name__", name))
+            );
+            assert_eq!(
+                records[0].get_field_owned("values"),
+                Some(DataField::from_int("values", 1))
+            );
+        }
     }
 }
