@@ -381,6 +381,116 @@ fn drain_sink_error_stats(
     merge_collectors_to_slice(collectors, slice);
 }
 
+#[derive(Debug)]
+struct BacklogRow {
+    group: String,
+    recv: u64,
+    out: u64,
+    backlog: i64,
+}
+
+fn emit_backlog_judgement(
+    set: &crate::stat::metric_set::MetricSet,
+    rt: runtime_counters::RuntimeCounterSnapshot,
+    verbose: bool,
+) {
+    let mut recv_by_group: BTreeMap<String, u64> = BTreeMap::new();
+    let mut out_by_group: BTreeMap<String, u64> = BTreeMap::new();
+
+    for report in set.units() {
+        if report.get_req().stage != StatStage::Sink {
+            continue;
+        }
+        let target = report.target_display();
+        if target.starts_with("__runtime") {
+            continue;
+        }
+        let amount: u64 = report
+            .get_data()
+            .iter()
+            .map(|r| r.stat.success as u64)
+            .sum();
+        if amount == 0 {
+            continue;
+        }
+
+        if target.ends_with("@recv") {
+            let group = if let Some((group, _)) = target.split_once('#') {
+                group
+            } else {
+                target.trim_end_matches("@recv")
+            };
+            *recv_by_group.entry(group.to_string()).or_insert(0) += amount;
+            continue;
+        }
+        if let Some((group, _)) = target.split_once('/') {
+            *out_by_group.entry(group.to_string()).or_insert(0) += amount;
+        }
+    }
+
+    let mut result = Vec::new();
+    for (group, recv) in &recv_by_group {
+        let out = out_by_group.get(group).copied().unwrap_or(0);
+        result.push(BacklogRow {
+            group: group.clone(),
+            recv: *recv,
+            out,
+            backlog: (*recv as i64) - (out as i64),
+        });
+    }
+    if result.is_empty() {
+        return;
+    }
+    result.sort_by(|a, b| {
+        b.backlog
+            .cmp(&a.backlog)
+            .then_with(|| a.group.cmp(&b.group))
+    });
+
+    let has_runtime_bp = rt.monitor_send_drop_full > 0
+        || rt.monitor_send_drop_closed > 0
+        || rt.sink_channel_full > 0;
+    let has_backlog = result.iter().any(|row| row.backlog > 0);
+    if !verbose && !has_runtime_bp && !has_backlog {
+        return;
+    }
+    info_ctrl!(
+        "backlog/runtime: monitor_drop_full={} monitor_drop_closed={} sink_ch_full={} sink_ch_closed={}",
+        rt.monitor_send_drop_full,
+        rt.monitor_send_drop_closed,
+        rt.sink_channel_full,
+        rt.sink_channel_closed
+    );
+    for row in result {
+        let status = if row.backlog <= 0 {
+            "OK"
+        } else if rt.sink_channel_full > 0 || rt.monitor_send_drop_full > 0 {
+            "BACKLOG+BP"
+        } else {
+            "BACKLOG"
+        };
+        if status == "OK" {
+            info_ctrl!(
+                "backlog: group={} recv={} out={} delta={} status={}",
+                row.group,
+                row.recv,
+                row.out,
+                row.backlog,
+                status
+            );
+        } else {
+            warn_ctrl!(
+                "backlog: group={} recv={} out={} delta={} status={}",
+                row.group,
+                row.recv,
+                row.out,
+                row.backlog,
+                status
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -881,115 +991,5 @@ log    : chars = read(log) | mask_text(pii) ;
             .await
             .unwrap()
             .unwrap();
-    }
-}
-
-#[derive(Debug)]
-struct BacklogRow {
-    group: String,
-    recv: u64,
-    out: u64,
-    backlog: i64,
-}
-
-fn emit_backlog_judgement(
-    set: &crate::stat::metric_set::MetricSet,
-    rt: runtime_counters::RuntimeCounterSnapshot,
-    verbose: bool,
-) {
-    let mut recv_by_group: BTreeMap<String, u64> = BTreeMap::new();
-    let mut out_by_group: BTreeMap<String, u64> = BTreeMap::new();
-
-    for report in set.units() {
-        if report.get_req().stage != StatStage::Sink {
-            continue;
-        }
-        let target = report.target_display();
-        if target.starts_with("__runtime") {
-            continue;
-        }
-        let amount: u64 = report
-            .get_data()
-            .iter()
-            .map(|r| r.stat.success as u64)
-            .sum();
-        if amount == 0 {
-            continue;
-        }
-
-        if target.ends_with("@recv") {
-            let group = if let Some((group, _)) = target.split_once('#') {
-                group
-            } else {
-                target.trim_end_matches("@recv")
-            };
-            *recv_by_group.entry(group.to_string()).or_insert(0) += amount;
-            continue;
-        }
-        if let Some((group, _)) = target.split_once('/') {
-            *out_by_group.entry(group.to_string()).or_insert(0) += amount;
-        }
-    }
-
-    let mut result = Vec::new();
-    for (group, recv) in &recv_by_group {
-        let out = out_by_group.get(group).copied().unwrap_or(0);
-        result.push(BacklogRow {
-            group: group.clone(),
-            recv: *recv,
-            out,
-            backlog: (*recv as i64) - (out as i64),
-        });
-    }
-    if result.is_empty() {
-        return;
-    }
-    result.sort_by(|a, b| {
-        b.backlog
-            .cmp(&a.backlog)
-            .then_with(|| a.group.cmp(&b.group))
-    });
-
-    let has_runtime_bp = rt.monitor_send_drop_full > 0
-        || rt.monitor_send_drop_closed > 0
-        || rt.sink_channel_full > 0;
-    let has_backlog = result.iter().any(|row| row.backlog > 0);
-    if !verbose && !has_runtime_bp && !has_backlog {
-        return;
-    }
-    info_ctrl!(
-        "backlog/runtime: monitor_drop_full={} monitor_drop_closed={} sink_ch_full={} sink_ch_closed={}",
-        rt.monitor_send_drop_full,
-        rt.monitor_send_drop_closed,
-        rt.sink_channel_full,
-        rt.sink_channel_closed
-    );
-    for row in result {
-        let status = if row.backlog <= 0 {
-            "OK"
-        } else if rt.sink_channel_full > 0 || rt.monitor_send_drop_full > 0 {
-            "BACKLOG+BP"
-        } else {
-            "BACKLOG"
-        };
-        if status == "OK" {
-            info_ctrl!(
-                "backlog: group={} recv={} out={} delta={} status={}",
-                row.group,
-                row.recv,
-                row.out,
-                row.backlog,
-                status
-            );
-        } else {
-            warn_ctrl!(
-                "backlog: group={} recv={} out={} delta={} status={}",
-                row.group,
-                row.recv,
-                row.out,
-                row.backlog,
-                status
-            );
-        }
     }
 }
