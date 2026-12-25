@@ -7,6 +7,7 @@ pub use model::dimension::DataDim;
 pub use model::dimension::StatTarget;
 pub use model::measure::MeasureUnit;
 pub use model::measure::TimedStat;
+pub use model::measure::wrapping_i64_counter_value;
 pub use model::record::SliceRecord;
 pub use model::record::StatStage;
 pub use model::request::StatReq;
