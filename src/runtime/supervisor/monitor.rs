@@ -1062,6 +1062,42 @@ log    : chars = read(log) | mask_text(pii) ;
     }
 
     #[tokio::test]
+    async fn monitor_stop_tail_accumulates_into_process_total() {
+        let _privacy = PRIVACY_STATS_LOCK.lock().await;
+        let (tx, mut rx) = mpsc::channel(8);
+        let group = TaskGroup::new("monitor-tail-cumulative", ShutdownCmd::Immediate);
+        let mut monitor = ActorMonitor::new(
+            group.subscribe(),
+            MonitorSinkHandle::new(Some(SinkTerminal::Channel(tx))),
+            false,
+            1,
+        );
+        let mon_send = monitor.send_agent();
+        let task = tokio::spawn(async move {
+            monitor
+                .stat_proc(vec![pick_stat_req()])
+                .await
+                .expect("monitor stat proc");
+        });
+
+        mon_send.try_send(pick_report(3)).expect("first window");
+        let first = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("first export")
+            .expect("first package");
+        assert_eq!(metric_values(&first, "wparse_receive_data"), vec![3]);
+
+        mon_send.try_send(pick_report(2)).expect("tail window");
+        group.cmd_stop_now().await.expect("stop monitor");
+        let tail = tokio::time::timeout(Duration::from_secs(3), rx.recv())
+            .await
+            .expect("tail export")
+            .expect("tail package");
+        assert_eq!(metric_values(&tail, "wparse_receive_data"), vec![5]);
+        task.await.expect("monitor task join");
+    }
+
+    #[tokio::test]
     async fn monitor_stop_completes_when_sink_channel_already_closed() {
         let _privacy = PRIVACY_STATS_LOCK.lock().await;
         let (tx, rx) = mpsc::channel(4);
