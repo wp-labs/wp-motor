@@ -69,8 +69,8 @@ fn snapshot(sink: &str, entry: &SinkErrorEntry) -> SinkErrorSnapshot {
 pub fn record_failure(sink: &str, count: u64, error: &str) -> u64 {
     let mut guard = lock_registry();
     let entry = guard.entry(sink.to_string()).or_default();
-    entry.dropped_total = entry.dropped_total.saturating_add(count);
-    entry.dropped_window = entry.dropped_window.saturating_add(count);
+    entry.dropped_total = entry.dropped_total.wrapping_add(count);
+    entry.dropped_window = entry.dropped_window.wrapping_add(count);
     entry.last_error_at = Some(Local::now());
     entry.last_error = Some(sanitize_error_text(error));
     entry.dropped_total
@@ -80,8 +80,8 @@ pub fn record_failure(sink: &str, count: u64, error: &str) -> u64 {
 pub fn record_drop(sink: &str, count: u64) -> u64 {
     let mut guard = lock_registry();
     let entry = guard.entry(sink.to_string()).or_default();
-    entry.dropped_total = entry.dropped_total.saturating_add(count);
-    entry.dropped_window = entry.dropped_window.saturating_add(count);
+    entry.dropped_total = entry.dropped_total.wrapping_add(count);
+    entry.dropped_window = entry.dropped_window.wrapping_add(count);
     entry.dropped_total
 }
 
@@ -181,6 +181,23 @@ mod tests {
     #[test]
     fn snapshot_for_unknown_sink_is_none() {
         assert!(snapshot_for("/sink/sink_error_stats/never_recorded").is_none());
+    }
+
+    #[test]
+    fn dropped_counters_keep_u64_past_i64_max() {
+        let _guard = test_lock();
+        let sink = "/sink/sink_error_stats/wrap";
+        {
+            let mut guard = lock_registry();
+            let entry = guard.entry(sink.to_string()).or_default();
+            entry.dropped_total = i64::MAX as u64;
+            entry.dropped_window = i64::MAX as u64;
+        }
+
+        assert_eq!(record_drop(sink, 1), i64::MAX as u64 + 1);
+        let snap = snapshot_for(sink).expect("snapshot");
+        assert_eq!(snap.dropped_total, i64::MAX as u64 + 1);
+        assert_eq!(snap.dropped_window, i64::MAX as u64 + 1);
     }
 
     #[test]

@@ -60,6 +60,77 @@ mod test {
         Ok(())
     }
 
+    fn pick_report(count: usize) -> ReportVariant {
+        let mut collector = wp_stat::StatCollector::new(
+            "tcp_1".into(),
+            StatReq {
+                stage: wp_stat::StatStage::Pick,
+                name: "pick_stat".into(),
+                target: StatTarget::All,
+                collect: vec!["source_type".into()],
+                max: 8,
+            },
+        );
+        collector.record_task_n("tcp_1", wp_stat::DataDim::from("tcp"), count);
+        ReportVariant::Stat(collector.collect_stat())
+    }
+
+    fn receive_values(metrics: &RuntimeMetrics, time_ms: i64) -> Vec<i64> {
+        metrics
+            .total
+            .monitor_records(time_ms)
+            .into_iter()
+            .filter(|row| {
+                row.get_field_owned("__name__")
+                    == Some(DataField::from_chars("__name__", "wparse_receive_data"))
+            })
+            .map(|row| {
+                row.get2("values")
+                    .and_then(|field| field.get_value().to_string().parse().ok())
+                    .unwrap_or(-1)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn total_merge_accumulates_pick_counts_across_windows() {
+        let mut metrics = RuntimeMetrics::default();
+        metrics.slice.merge_slice(pick_report(3));
+        metrics.sum_up();
+        assert_eq!(receive_values(&metrics, 1), vec![3]);
+
+        metrics.slice.merge_slice(pick_report(2));
+        metrics.sum_up();
+        assert_eq!(receive_values(&metrics, 2), vec![5]);
+    }
+
+    #[test]
+    fn idle_sum_up_keeps_last_cumulative_pick_series() {
+        let mut metrics = RuntimeMetrics::default();
+        metrics.slice.merge_slice(pick_report(4));
+        metrics.sum_up();
+
+        metrics.sum_up();
+        let rows = metrics.total.monitor_records(99);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            rows[0].get_field_owned("values"),
+            Some(DataField::from_int("values", 4))
+        );
+        assert_eq!(
+            rows[0].get_field_owned("ts"),
+            Some(DataField::from_int("ts", 99))
+        );
+        assert_eq!(
+            rows[0].get_field_owned("source_type"),
+            Some(DataField::from_chars("source_type", "tcp"))
+        );
+        assert_eq!(
+            rows[0].get_field_owned("source_name"),
+            Some(DataField::from_chars("source_name", "tcp_1"))
+        );
+    }
+
     /*
     #[test]
     fn test_stat() -> anyhow::Result<()> {

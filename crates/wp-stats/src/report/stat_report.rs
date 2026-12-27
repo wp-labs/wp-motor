@@ -350,7 +350,7 @@ mod tests {
         let result = total.get_data().clone();
         for item in result {
             if let Some(found) = expect.get(item.slices_key()) {
-                assert_eq!(item.stat.total, *found);
+                assert_eq!(item.stat.total, *found as u64);
             }
         }
     }

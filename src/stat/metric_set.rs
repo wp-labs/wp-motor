@@ -92,7 +92,7 @@ impl MetricSet {
 
         println!("\n{}", table);
     }
-    /// 仅供自监控出口使用。每条统计行生成一条增量指标记录，整批共用毫秒时间。
+    /// 仅供自监控出口使用。每条统计行生成一条指标记录，整批共用毫秒时间。
     pub(crate) fn monitor_records(&self, time_ms: i64) -> Vec<DataRecord> {
         crate::stat::metric_export::monitor_metric_records(&self.units, time_ms)
     }

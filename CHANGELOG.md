@@ -5,6 +5,14 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.49.4 Unreleased]
+
+### Changed
+
+- **monitor 指标改为进程累计**：`values` 为进程启动以来的累计值。本窗空闲但以前出现过的序列继续输出上次累计值和完整标签，只更新 `ts`。停机尾窗先累加再导出。终端 `--print_stat` 的表和打印时机不变。
+- **统计计数统一为 `u64`**：`MeasureUnit.total` / `success` 从 `usize` 改为 `u64`，与 sink 丢弃、runtime、privacy 计数对齐。批次长度仍用 `usize`。写出 `DataField` 和 monitor `values` 时再转为 `i64`。
+- **统计计数按 `u64` 累加**：`MeasureUnit` 和 sink 丢弃计数超过 `u64::MAX` 后自然回绕到 0。写出 `DataField` 和 monitor `values` 时，超过 `i64::MAX` 的值再回绕到 0，避免导出负数。
+
 ## [1.49.3] - 2026-12-24
 
 ### Changed
